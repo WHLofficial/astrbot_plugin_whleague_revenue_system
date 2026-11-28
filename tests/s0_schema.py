@@ -30,8 +30,9 @@ DROPPED_TABLES = {
     "venue_bookings", "influence_history", "season_names", "round_names",
 }
 MATCHES_COLUMNS = {
-    "id", "season_number", "tournament_id", "competition", "round_no", "leg",
-    "stage_name", "home_team", "away_team", "home_score", "away_score",
+    "id", "season_number", "tournament_id", "competition", "stage_id",
+    "stage_kind", "stage_round", "round_no", "leg", "stage_name",
+    "home_team", "away_team", "home_score", "away_score",
     "pen_home", "pen_away", "result", "score", "tour_status", "walkover_side",
     "weather", "wx_coef", "week_no", "day_no", "match_time", "tour_match_id",
     "synced_at", "created_at",
@@ -257,7 +258,7 @@ async def test_fresh_db_five_tables():
         try:
             await init_schema(db)
             assert await _table_set(db) == CORE_TABLES
-            assert await _version_of(db) == str(SCHEMA_VERSION) == "15"
+            assert await _version_of(db) == str(SCHEMA_VERSION) == "16"
             cols = await _table_columns(db.conn, "matches")
             assert cols == MATCHES_COLUMNS, cols ^ MATCHES_COLUMNS
             assert not (cols & DROPPED_MATCH_COLUMNS)
@@ -292,7 +293,7 @@ async def test_fresh_db_idempotent():
             await init_schema(db)
             await init_schema(db)  # 连跑两遍
             assert await _table_set(db) == CORE_TABLES
-            assert await _version_of(db) == "15"
+            assert await _version_of(db) == "16"
             rows = await db.fetchall("SELECT * FROM league_state")
             assert len(rows) == 1 and rows[0]["season_label"] == "S1"
         finally:
@@ -310,7 +311,7 @@ async def test_v13_db_migration_to_v15():
         await db.init()
         try:
             await init_schema(db)
-            assert await _version_of(db) == "15"
+            assert await _version_of(db) == "16"
             assert await _table_set(db) == CORE_TABLES
             assert not (await _table_set(db)) & DROPPED_TABLES
             cols = await _table_columns(db.conn, "matches")
@@ -318,9 +319,12 @@ async def test_v13_db_migration_to_v15():
             # 行数不变
             rows = await db.fetchall("SELECT * FROM matches ORDER BY id")
             assert len(rows) == 5
-            # season 2→9、leg/stage_name、walkover
+            # season 2→9、leg/stage、walkover
             assert all(r["season_number"] == 9 for r in rows)
-            assert all(r["leg"] == 0 and r["stage_name"] == "" for r in rows)
+            assert all(r["leg"] == 0 for r in rows)
+            assert all(r["stage_id"] in {1, 2, 6} for r in rows)
+            assert all(r["stage_kind"] in {"round_robin", "group"} for r in rows)
+            assert all(r["stage_round"] >= 1 for r in rows)
             assert all(r["walkover_side"] is None for r in rows)
             # competition→tournament_id；旧文本「联赛」归一为「顶级联赛」
             # （v3 读路径/club 映射统一「顶级联赛」，不归一则迁移行全查空）
@@ -379,7 +383,7 @@ async def test_v12_db_migration_to_v15():
         await db.init()
         try:
             await init_schema(db)
-            assert await _version_of(db) == "15"
+            assert await _version_of(db) == "16"
             assert await _table_set(db) == CORE_TABLES
             rows = await db.fetchall("SELECT * FROM matches")
             assert len(rows) == 5
@@ -400,7 +404,7 @@ async def test_v14_db_migration_dedup_tour_match_id():
         await db.init()
         try:
             await init_schema(db)
-            assert await _version_of(db) == "15"
+            assert await _version_of(db) == "16"
             rows = await db.fetchall("SELECT * FROM matches ORDER BY id")
             assert len(rows) == 5
             assert rows[0]["tour_match_id"] == 501, "最小 id 保留绑定"
@@ -409,7 +413,7 @@ async def test_v14_db_migration_dedup_tour_match_id():
             assert rows[3]["tour_match_id"] is None and rows[4]["tour_match_id"] is None
             # 幂等：迁移后再跑 init_schema 不报错、版本不回退
             await init_schema(db)
-            assert await _version_of(db) == "15"
+            assert await _version_of(db) == "16"
             assert await _table_set(db) == CORE_TABLES
         finally:
             await db.close()
@@ -433,16 +437,16 @@ async def test_migration_below_12_raises():
         tmp.cleanup()
 
 
-async def test_migration_above_15_raises():
+async def test_migration_above_16_raises():
     tmp = tempfile.TemporaryDirectory()
     try:
-        path = str(Path(tmp.name) / "v16.db")
-        await _make_bare_version_db(path, "16")
+        path = str(Path(tmp.name) / "v17.db")
+        await _make_bare_version_db(path, "17")
         db = DatabaseManager(path)
         await db.init()
         try:
             await _expect_runtime_error(db, "16")
-            assert await _version_of(db) == "16"
+            assert await _version_of(db) == "17"
         finally:
             await db.close()
     finally:
@@ -564,7 +568,7 @@ async def test_dao_config_kv():
             assert await dao.get_config("k") == "v2"
             all_cfg = {r["key"]: r["value"] for r in await dao.get_all_config()}
             assert all_cfg["k"] == "v2"
-            assert all_cfg["schema_version"] == "15"
+            assert all_cfg["schema_version"] == "16"
         finally:
             await db.close()
     finally:
@@ -646,9 +650,10 @@ async def test_dao_match_upsert():
             # 唯一索引：直接插重复 tour_match_id 被拒
             try:
                 await db.execute(
-                    "INSERT INTO matches (season_number, tournament_id, competition, round_no, "
+                    "INSERT INTO matches (season_number, tournament_id, competition, "
+                    "stage_id, stage_kind, stage_round, round_no, "
                     "leg, home_team, away_team, tour_match_id) "
-                    "VALUES (9, 1, '顶级联赛', 14, 0, 'X', 'Y', 901)"
+                    "VALUES (9, 1, '顶级联赛', 1, 'round_robin', 3, 3, 0, 'X', 'Y', 901)"
                 )
                 assert False, "重复 tour_match_id 应违反 partial 唯一索引"
             except Exception as e:

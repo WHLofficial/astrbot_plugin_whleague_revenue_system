@@ -162,12 +162,15 @@ CREATE TABLE plugin_config (
 - 次级：base 1–14；final 15–20；playoff elim 21–22。
 - 冠军杯：group 1–6；elim 7+。
 
-`round_no = offset + tour.round`。不要用 `stage_offsets` 旧逻辑（elim 返回 None）。
+> 2026-11-28 v3.1.0 更新：上面这套「累计 offset + round_no」已被 stage 模型取代。
+> 现在直接写 `stage_id/stage_kind/stage_round`，`round_no` 只是 `stage_round` 的兼容镜像；
+> 唯一键与匹配键改为 `(season_number, tournament_id, stage_id, stage_round, leg, home_team, away_team)`。
+> `stage_offsets` 与 `tour_round_map` 已删除。
 
 ### 5.3 匹配
 
 - `tour_match_id` 优先。
-- 无 id 时用 `(season_number, tournament_id, round_no, leg, home_team, away_team)` 兜底。
+- 无 id 时用 `(season_number, tournament_id, stage_id, stage_round, leg, home_team, away_team)` 兜底。
 - CPU 后缀 `(CPU)`/`（CPU）` 归一后匹配；展示保留原名。
 - 轮空（note 含「轮空」）不落库。
 - 对手未定/placeholder 不落库，计入 skipped。

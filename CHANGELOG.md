@@ -3,6 +3,22 @@
 本文件记录本项目的显著变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [3.1.0] - 2026-11-28
+
+### Added
+
+- **schema v16**：`matches` 新增 `stage_id/stage_kind/stage_round`，`round_no` 改为 stage_round 的兼容镜像；唯一键与索引改为 stage 维度；迁移支持 v12–v15 → v16，迁移后 `stage 字段无 NULL`、`round_no == stage_round`。
+- **stage 内轮次直读**：tour_sync 不再累计跨阶段 offset，直接写 tour 的 `stageId + stage.round`；冠军杯小组赛/1/4 决赛/半决赛/决赛、次级预赛/冠军组/挑战组/附加赛都有稳定 stage 名。
+- **两回合分图**：`/主场轮次预告图` 与 `/主场轮次统计图` 在同一轮有两回合时，按 leg 各出一张图；指定 `首回合/次回合` 时只出一张。
+- **无空格轮次写法**：支持 `冠军杯半决赛次回合`、`次级附加赛首回合`、`冠军杯小组赛3`；旧的分词写法仍兼容。
+- **生产副本演练脚本** `scripts/rehearse_v16.py`：只读复制、只迁移副本、校验 stage 字段/行数/完整性，并比对源库 SHA256。
+
+### Changed
+
+- **天气推送/上座拉取**：直接用 `stage_round` 定位 club，不再读写 `tour_round_map` 换算表。
+- **赛季走势图**：顶级只取 stage1、次级只取 stage2，避免冠军组/附加赛轮次污染积分。
+- **版本**：插件 3.0.0 → 3.1.0；测试覆盖 v16 迁移、stage 映射、无空格命令与双回合解析。
+
 ## [3.0.0] - 2026-11-15
 
 **破坏性变更**：插件从「经营模拟器」收敛为「WHL 展示插件」——只保留赛程/赛果、天气、三张图、帮助。

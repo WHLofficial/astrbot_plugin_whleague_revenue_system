@@ -6,6 +6,7 @@ v3 只保留展示插件用到的部分：天气抽取/系数固化、轮次 tok
 
 import random
 import re
+from dataclasses import dataclass
 
 from ..config.defaults import parse_json_object
 
@@ -72,23 +73,128 @@ def split_competition(cfg: dict, s: str) -> tuple[str | None, str]:
     return None, s
 
 
-def parse_round_token(cfg: dict, token) -> tuple[str | None, int]:
-    """轮次支持文字，按前缀识别赛事：如「顶级9」「次级11」「冠军3」「联赛12」。
+_STAGE_NAMES = (
+    ("1/4决赛", ("1/4决赛", "四分之一决赛", "八强")),
+    ("半决赛", ("半决赛",)),
+    ("决赛", ("决赛",)),
+    ("小组赛", ("小组赛",)),
+    ("附加赛", ("附加赛",)),
+    ("冠军组", ("冠军组",)),
+    ("挑战组", ("挑战组",)),
+    ("预赛阶段", ("预赛阶段", "预赛")),
+)
+_CUP_ELIM = {"1/4决赛": 1, "半决赛": 2, "决赛": 3}
 
-    返回 (赛事, 轮次号)；无前缀命中则赛事为 None（= 全部赛事，与帮助文案一致），
-    轮次取其中的数字。
+
+@dataclass(frozen=True)
+class RoundRef:
+    """一次轮次查询的完整定位：赛事 + 阶段 + 阶段内轮次 + 回合。"""
+
+    competition: str | None
+    stage_id: int | None
+    stage_name: str | None
+    stage_round: int | None
+    leg: int
+    label: str
+
+
+def _stage_id_for(competition: str | None, stage_name: str | None, round_no: int | None) -> int | None:
+    """把「赛事 + 阶段名」落到 tour stage id；数字轮次用默认阶段。"""
+    comp = competition or ""
+    name = stage_name or ""
+    if comp == "顶级联赛":
+        return 1
+    if comp == "次级联赛":
+        return {"冠军组": 3, "挑战组": 4, "附加赛": 5, "预赛阶段": 2}.get(name, 2)
+    if comp == "冠军杯":
+        if name in _CUP_ELIM:
+            return 7
+        if name == "小组赛":
+            return 6
+        return 6 if round_no is not None and 1 <= round_no <= 3 else None
+    return None
+
+
+def parse_round_ref(cfg: dict, token) -> RoundRef:
+    """解析轮次定位，支持无空格连写。
+
+    例：顶级12 / 次级11 / 冠军3 / 冠军杯半决赛 / 冠军杯半决赛次回合 /
+        次级附加赛首回合 / 冠军杯小组赛3 / 冠军杯1/4决赛。
+    中文阶段名优先于数字；冠军杯「4/5/6」仍按旧口径兼容为 1/4 决赛/半决赛/决赛。
     """
     s = str(token or "").strip()
     if not s:
         raise ValueError("轮次不能为空")
     comp, rest = split_competition(cfg, s)
+    rest = re.sub(r"\s+", "", rest)
+    leg = 0
+    for suffix, v in (("首回合", 1), ("第一回合", 1), ("次回合", 2), ("第二回合", 2)):
+        if rest.endswith(suffix):
+            leg = v
+            rest = rest[: -len(suffix)]
+            break
+
+    stage_name = None
+    for canonical, aliases in _STAGE_NAMES:
+        if any(a in rest for a in aliases):
+            stage_name = canonical
+            for a in aliases:
+                rest = rest.replace(a, "")
+            break
+
     digits = re.sub(r"\D", "", rest)
-    if not digits:
-        raise ValueError(f"轮次需包含数字: {token}")
-    round_no = int(digits)
-    if round_no < 1:
+    round_no = int(digits) if digits else None
+    if round_no is not None and round_no < 1:
         raise ValueError(f"轮次需为正数: {token}")
-    return comp, round_no
+
+    if stage_name is None and round_no is None:
+        raise ValueError(f"轮次需包含数字或阶段名: {token}")
+
+    if comp == "冠军杯":
+        if stage_name is None and round_no is not None:
+            if 1 <= round_no <= 3:
+                stage_name, round_no = "小组赛", round_no
+            elif 4 <= round_no <= 6:
+                # 旧口径兼容：4/5/6 = 1/4 决赛/半决赛/决赛
+                stage_name = {4: "1/4决赛", 5: "半决赛", 6: "决赛"}[round_no]
+                round_no = round_no - 3
+            else:
+                raise ValueError("冠军杯轮次只能是 1-3 或 1/4决赛/半决赛/决赛")
+        elif stage_name in _CUP_ELIM and round_no is None:
+            round_no = _CUP_ELIM[stage_name]
+        elif stage_name == "小组赛" and round_no is None:
+            raise ValueError("冠军杯小组赛需要轮次数字，如 冠军杯小组赛3")
+
+    if round_no is None and stage_name in _CUP_ELIM:
+        round_no = _CUP_ELIM[stage_name]
+    if round_no is None and stage_name == "附加赛":
+        # 次级附加赛只有一轮淘汰，首/次回合共用一个 stage_round
+        round_no = 1
+
+    stage_id = _stage_id_for(comp, stage_name, round_no)
+    if comp == "冠军杯" and stage_id is None:
+        raise ValueError("冠军杯需要明确阶段：小组赛/1/4决赛/半决赛/决赛")
+
+    if comp == "冠军杯" and stage_name in _CUP_ELIM:
+        # 冠军杯淘汰赛的 stage_round 是 1/2/3，不再拼「第 N 轮」，标题就是「半决赛·次回合」
+        label = stage_name
+    elif stage_name and round_no is not None:
+        label = f"{stage_name}·第{round_no}轮"
+    elif stage_name:
+        label = stage_name
+    else:
+        label = f"第{round_no}轮"
+    if leg:
+        label += "·首回合" if leg == 1 else "·次回合"
+    return RoundRef(comp, stage_id, stage_name, round_no, leg, label)
+
+
+def parse_round_token(cfg: dict, token) -> tuple[str | None, int]:
+    """兼容旧接口：返回 (赛事, 轮次号)。新代码请用 parse_round_ref。"""
+    ref = parse_round_ref(cfg, token)
+    if ref.stage_round is None:
+        raise ValueError(f"轮次需包含数字: {token}")
+    return ref.competition, ref.stage_round
 
 
 def weather_ranges(cfg: dict) -> dict:

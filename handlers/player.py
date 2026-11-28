@@ -5,7 +5,7 @@ from collections.abc import AsyncGenerator
 from astrbot.api.event import MessageEventResult
 
 from ..services.chart_service import ChartError
-from ..services.formula import parse_round_token
+from ..services.formula import parse_round_ref
 from ..utils.help_text import build_help
 
 
@@ -30,20 +30,24 @@ class PlayerHandler:
     async def round_chart(self, event) -> AsyncGenerator[MessageEventResult, None]:
         parts = event.get_message_str().split(maxsplit=1)
         if len(parts) < 2:
-            yield event.plain_result("用法: /主场轮次统计图 <轮次>\n轮次支持前缀：顶级9/次级11/冠军3")
+            yield event.plain_result(
+                "用法: /主场轮次统计图 <轮次>\n"
+                "轮次支持：顶级9 / 次级11 / 冠军3 / 冠军杯半决赛 / 冠军杯半决赛次回合（无空格连写）"
+            )
             return
         try:
-            competition, round_no = parse_round_token(self._plugin.config_cache, parts[1])
+            ref = parse_round_ref(self._plugin.config_cache, parts[1])
         except ValueError as e:
             yield event.plain_result(str(e))
             return
         result = await self._run(
-            event, self._plugin.chart_service.render_round_chart(round_no, competition)
+            event, self._plugin.chart_service.render_round_charts(ref)
         )
-        if "error" in result:
+        if isinstance(result, dict) and "error" in result:
             yield event.plain_result(result["error"])
             return
-        yield event.image_result(result)
+        for path in result:
+            yield event.image_result(path)
 
     async def season_chart(self, event) -> AsyncGenerator[MessageEventResult, None]:
         parts = event.get_message_str().split()
@@ -61,17 +65,22 @@ class PlayerHandler:
     async def preview_chart(self, event) -> AsyncGenerator[MessageEventResult, None]:
         parts = event.get_message_str().split(maxsplit=1)
         if len(parts) < 2:
-            yield event.plain_result("用法: /主场轮次预告图 <轮次>\n上半为对阵（已赛含比分）、下半为天气预报\n轮次支持前缀：顶级9/次级11/冠军3")
+            yield event.plain_result(
+                "用法: /主场轮次预告图 <轮次>\n"
+                "上半为对阵（已赛含比分）、下半为天气预报；两回合各一张\n"
+                "轮次支持：顶级9 / 次级11 / 冠军3 / 冠军杯半决赛 / 冠军杯半决赛次回合（无空格连写）"
+            )
             return
         try:
-            competition, round_no = parse_round_token(self._plugin.config_cache, parts[1])
+            ref = parse_round_ref(self._plugin.config_cache, parts[1])
         except ValueError as e:
             yield event.plain_result(str(e))
             return
         result = await self._run(
-            event, self._plugin.chart_service.render_round_preview_chart(round_no, competition)
+            event, self._plugin.chart_service.render_round_preview_charts(ref)
         )
-        if "error" in result:
+        if isinstance(result, dict) and "error" in result:
             yield event.plain_result(result["error"])
             return
-        yield event.image_result(result)
+        for path in result:
+            yield event.image_result(path)

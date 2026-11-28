@@ -21,6 +21,7 @@ from astrbot_plugin_whleague_revenue_system.services.chart_service import (  # n
     _season_points,
 )
 from astrbot_plugin_whleague_revenue_system.services.club_sync import ClubSyncClient  # noqa: E402
+from astrbot_plugin_whleague_revenue_system.services.formula import parse_round_ref  # noqa: E402
 
 
 def _row(mid, tid, comp, rnd, home, away, tstatus="pending", leg=0, score=None,
@@ -151,7 +152,7 @@ async def test_render_round_chart_attendance_missing_and_png():
         out = await svc.render_round_chart(12, "顶级联赛")
         p = Path(out)
         assert p.exists() and p.stat().st_size > 0
-        assert p.name == "round_s9_顶级联赛_r12.png", p.name
+        assert p.name == "round_s9_顶级联赛_12.png", p.name
         # 全部未赛 → 还没有赛果
         try:
             await svc.render_round_chart(13, "顶级联赛")
@@ -171,10 +172,36 @@ async def test_render_round_preview_chart_png_and_score_column():
         out = await svc.render_round_preview_chart(12, "顶级联赛")
         p = Path(out)
         assert p.exists() and p.stat().st_size > 0
-        assert p.name == "preview_s9_顶级联赛_r12.png", p.name
+        assert p.name == "preview_s9_顶级联赛_12.png", p.name
         # 预告图对应 R12 本地三行（已赛行比分列非空、弃权显示「弃权」）
         sched = await db.fetchall("SELECT tour_match_id, score FROM matches WHERE round_no=12 ORDER BY tour_match_id")
         assert [r["score"] for r in sched] == ["2:1", "1:1", "弃权"]
+    finally:
+        ClubSyncClient.fetch_fixtures = original
+        await db.close()
+        tmp.cleanup()
+
+
+async def test_render_round_preview_charts_splits_two_legs():
+    tmp, db, dao, svc, original = await _render_env(monkey_fixtures=False)
+    try:
+        for leg, home, away, mid in ((1, "巴塞罗那", "拜仁", 701), (2, "拜仁", "巴塞罗那", 702)):
+            await dao.upsert_match(
+                9, 3, "冠军杯", 2, home, away, leg=leg,
+                stage_id=7, stage_kind="elim", stage_round=2, stage_name="半决赛",
+                week_no=20, day_no=6, match_time="20:00", tour_match_id=mid,
+            )
+        ref = parse_round_ref({}, "冠军杯半决赛")
+        paths = await svc.render_round_preview_charts(ref)
+        assert len(paths) == 2, paths
+        names = [Path(p).name for p in paths]
+        assert sum("L1" in n for n in names) == 1, names
+        assert sum("L2" in n for n in names) == 1, names
+        assert all(Path(p).exists() and Path(p).stat().st_size > 0 for p in paths)
+        # 指定次回合只出一张
+        ref2 = parse_round_ref({}, "冠军杯半决赛次回合")
+        paths2 = await svc.render_round_preview_charts(ref2)
+        assert len(paths2) == 1 and "L2" in Path(paths2[0]).name, paths2
     finally:
         ClubSyncClient.fetch_fixtures = original
         await db.close()

@@ -7,6 +7,7 @@ schema v15 的 16 张旧表一起下线。
 from datetime import datetime
 
 from ..services.formula import competition_texts
+from .schema import _stage_v16
 
 
 class StadiumDAO:
@@ -91,13 +92,14 @@ class StadiumDAO:
     # ─── matches（赛程/赛果同步面） ───────────────────────
 
     async def list_matches_by_season(self, season: int) -> list:
-        """取一季全部赛程行（v15 列集，含 tour 绑定与赛果），供全量同步比对。"""
+        """取一季全部赛程行（v16 列集，含 stage/round/leg 与 tour 绑定），供全量同步比对。"""
         cur = await self._db.execute(
-            "SELECT id, season_number, tournament_id, competition, round_no, leg, stage_name, "
+            "SELECT id, season_number, tournament_id, competition, "
+            "stage_id, stage_kind, stage_round, round_no, leg, stage_name, "
             "home_team, away_team, home_score, away_score, pen_home, pen_away, result, score, "
             "tour_status, walkover_side, weather, wx_coef, week_no, day_no, match_time, "
             "tour_match_id, synced_at FROM matches "
-            "WHERE season_number=? ORDER BY round_no, leg, id",
+            "WHERE season_number=? ORDER BY tournament_id, stage_id, stage_round, leg, id",
             (season,),
         )
         try:
@@ -115,14 +117,26 @@ class StadiumDAO:
         week_no: int | None = None, day_no: int | None = None,
         match_time: str | None = None, tour_match_id: int | None = None,
         synced_at: str | None = None, match_id: int | None = None,
+        stage_id: int | None = None, stage_kind: str | None = None,
+        stage_round: int | None = None,
     ) -> int:
         """赛程行 upsert（tour 同步入口）：显式 match_id > tour_match_id > 唯一键。
 
-        命中已有行时覆盖 leg/比分/点球/result/score/tour_status/walkover/轮次/
-        时刻/tour_match_id/synced_at（stage_name 仅在传非空值时覆盖）；不触碰
-        weather/wx_coef（天气由插件本地管理）。返回 match id。
-        match_id 由引擎先做归一队名匹配后显式传入，跳过自匹配。
+        v16：优先使用调用方给的 stage_id/stage_round；未给时按旧 round_no 用
+        `_stage_v16` 反推（测试/旧脚本兼容）。round_no 始终写成 stage_round 的镜像。
         """
+        if stage_id is None:
+            stage_id, inferred_kind, inferred_round, inferred_name = _stage_v16(
+                tournament_id, round_no, stage_name
+            )
+            stage_kind = stage_kind or inferred_kind
+            stage_round = stage_round or inferred_round
+            stage_name = stage_name or inferred_name
+        stage_id = int(stage_id)
+        stage_kind = str(stage_kind or "round_robin")
+        stage_round = int(stage_round if stage_round is not None else round_no)
+        round_no = stage_round
+
         row = None
         if match_id is not None:
             row = await self._db.fetchone("SELECT id FROM matches WHERE id=?", (match_id,))
@@ -133,32 +147,33 @@ class StadiumDAO:
         if row is None:
             row = await self._db.fetchone(
                 "SELECT id FROM matches WHERE season_number=? AND tournament_id=? "
-                "AND round_no=? AND leg=? AND home_team=? AND away_team=?",
-                (season, tournament_id, round_no, leg, home_team, away_team),
+                "AND stage_id=? AND stage_round=? AND leg=? AND home_team=? AND away_team=?",
+                (season, tournament_id, stage_id, stage_round, leg, home_team, away_team),
             )
         if row is not None:
             await self._db.execute(
-                "UPDATE matches SET round_no=?, leg=?, "
+                "UPDATE matches SET stage_id=?, stage_kind=?, stage_round=?, round_no=?, leg=?, "
                 "stage_name=COALESCE(NULLIF(?, ''), stage_name), "
                 "home_score=?, away_score=?, pen_home=?, pen_away=?, result=?, score=?, "
                 "tour_status=?, walkover_side=?, week_no=?, day_no=?, match_time=?, "
                 "tour_match_id=COALESCE(?, tour_match_id), synced_at=COALESCE(?, synced_at) "
                 "WHERE id=?",
-                (round_no, leg, stage_name, home_score, away_score, pen_home, pen_away,
-                 result, score, tour_status, walkover_side, week_no, day_no, match_time,
-                 tour_match_id, synced_at, row["id"]),
+                (stage_id, stage_kind, stage_round, round_no, leg, stage_name,
+                 home_score, away_score, pen_home, pen_away, result, score, tour_status,
+                 walkover_side, week_no, day_no, match_time, tour_match_id, synced_at,
+                 row["id"]),
             )
             return int(row["id"])
         cur = await self._db.execute(
-            "INSERT INTO matches (season_number, tournament_id, competition, round_no, leg, "
-            "stage_name, home_team, away_team, home_score, away_score, pen_home, pen_away, "
-            "result, score, tour_status, walkover_side, week_no, day_no, match_time, "
-            "tour_match_id, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?)",
-            (season, tournament_id, competition, round_no, leg, stage_name, home_team,
-             away_team, home_score, away_score, pen_home, pen_away, result, score,
-             tour_status, walkover_side, week_no, day_no, match_time, tour_match_id,
-             synced_at),
+            "INSERT INTO matches (season_number, tournament_id, competition, stage_id, "
+            "stage_kind, stage_round, round_no, leg, stage_name, home_team, away_team, "
+            "home_score, away_score, pen_home, pen_away, result, score, tour_status, "
+            "walkover_side, week_no, day_no, match_time, tour_match_id, synced_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (season, tournament_id, competition, stage_id, stage_kind, stage_round,
+             round_no, leg, stage_name, home_team, away_team, home_score, away_score,
+             pen_home, pen_away, result, score, tour_status, walkover_side, week_no,
+             day_no, match_time, tour_match_id, synced_at),
         )
         try:
             return int(cur.lastrowid)
@@ -177,7 +192,8 @@ class StadiumDAO:
                 row = op["row"]
                 if op["kind"] == "update":
                     await conn.execute(
-                        "UPDATE matches SET round_no=?, leg=?, stage_name=?, "
+                        "UPDATE matches SET stage_id=?, stage_kind=?, stage_round=?, "
+                        "round_no=?, leg=?, stage_name=?, "
                         "home_team=?, away_team=?, home_score=?, away_score=?, "
                         "pen_home=?, pen_away=?, result=?, score=?, tour_status=?, "
                         "walkover_side=?, "
@@ -187,6 +203,7 @@ class StadiumDAO:
                         "match_time=COALESCE(?, match_time), "
                         "tour_match_id=?, synced_at=? WHERE id=? AND season_number=?",
                         (
+                            row["stage_id"], row["stage_kind"], row["stage_round"],
                             row["round_no"], row["leg"], row["stage_name"],
                             row["home_team"], row["away_team"], row["home_score"],
                             row["away_score"], row["pen_home"], row["pen_away"],
@@ -200,13 +217,15 @@ class StadiumDAO:
                 else:
                     await conn.execute(
                         "INSERT INTO matches (season_number, tournament_id, competition, "
-                        "round_no, leg, stage_name, home_team, away_team, home_score, "
-                        "away_score, pen_home, pen_away, result, score, tour_status, "
-                        "walkover_side, week_no, day_no, match_time, tour_match_id, "
-                        "synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                        "?, ?, ?, ?, ?, ?)",
+                        "stage_id, stage_kind, stage_round, round_no, leg, stage_name, "
+                        "home_team, away_team, home_score, away_score, pen_home, pen_away, "
+                        "result, score, tour_status, walkover_side, week_no, day_no, "
+                        "match_time, tour_match_id, synced_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                        "?, ?, ?, ?, ?)",
                         (
                             season, row["tournament_id"], row["competition"],
+                            row["stage_id"], row["stage_kind"], row["stage_round"],
                             row["round_no"], row["leg"], row["stage_name"],
                             row["home_team"], row["away_team"], row["home_score"],
                             row["away_score"], row["pen_home"], row["pen_away"],
@@ -243,6 +262,23 @@ class StadiumDAO:
             (season, round_no),
         )
 
+    async def get_stage_matches(
+        self, season: int, tournament_id: int, stage_id: int, stage_round: int,
+        leg: int | None = None,
+    ) -> list:
+        """v16：按赛季 + 赛事 + stage + stage_round（可选 leg）取赛程行。"""
+        if leg is None:
+            return await self._db.fetchall(
+                "SELECT * FROM matches WHERE season_number=? AND tournament_id=? "
+                "AND stage_id=? AND stage_round=? ORDER BY leg, id",
+                (season, tournament_id, stage_id, stage_round),
+            )
+        return await self._db.fetchall(
+            "SELECT * FROM matches WHERE season_number=? AND tournament_id=? "
+            "AND stage_id=? AND stage_round=? AND leg=? ORDER BY id",
+            (season, tournament_id, stage_id, stage_round, leg),
+        )
+
     # ─── 天气 ─────────────────────────────────────────────
 
     async def set_match_weather(
@@ -257,6 +293,21 @@ class StadiumDAO:
             "UPDATE matches SET weather=?, wx_coef=COALESCE(?, wx_coef) "
             "WHERE season_number=? AND tournament_id=? AND round_no=?",
             (weather, wx_coef, season, tournament_id, round_no),
+        )
+        try:
+            return cur.rowcount or 0
+        finally:
+            await cur.close()
+
+    async def set_stage_weather(
+        self, season: int, tournament_id: int, stage_id: int, stage_round: int,
+        weather: str, wx_coef: float | None = None,
+    ) -> int:
+        """v16：按 stage + stage_round 写天气，避免冠军杯小组/淘汰赛同轮串场。"""
+        cur = await self._db.execute(
+            "UPDATE matches SET weather=?, wx_coef=COALESCE(?, wx_coef) "
+            "WHERE season_number=? AND tournament_id=? AND stage_id=? AND stage_round=?",
+            (weather, wx_coef, season, tournament_id, stage_id, stage_round),
         )
         try:
             return cur.rowcount or 0

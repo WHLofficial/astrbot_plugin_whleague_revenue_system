@@ -19,14 +19,12 @@ from astrbot_plugin_whleague_revenue_system.db.schema import init_schema  # noqa
 from astrbot_plugin_whleague_revenue_system.services.club_sync import parse_current_season  # noqa: E402
 from astrbot_plugin_whleague_revenue_system.services.tour_sync import (  # noqa: E402
     TourSyncService,
-    effective_round,
     final_result,
-    load_round_map,
     local_rows_for_tournament,
     map_tournament_rows,
     normalize_team,
     plan_sync,
-    stage_offsets,
+    stage_meta,
 )
 
 STAGES_SECOND = [
@@ -56,24 +54,32 @@ def _m(mid, sid, rnd, home, away, status="pending", leg=None, sh=None, sa=None,
     }
 
 
-async def test_normalize_and_stage_offsets():
+async def test_normalize_and_stage_meta():
     assert normalize_team("利物浦 (CPU)") == "利物浦"
     assert normalize_team("拜仁（CPU）") == "拜仁"
     assert normalize_team(" 利物浦  (cpu) ") == "利物浦"
 
-    matches_second = [
-        _m(1, 201, 14, "A", "B"), _m(2, 202, 6, "A", "B"),
-        _m(3, 203, 2, "A", "B", leg=2),
-    ]
-    off = stage_offsets(STAGES_SECOND, matches_second)
-    assert off == {201: 0, 202: 14, 203: 20}, off
-    off_cup = stage_offsets(STAGES_CUP, [_m(1, 301, 6, "A", "B"), _m(2, 302, 1, "A", "B")])
-    assert off_cup == {301: 0, 302: 6}, off_cup
-    off_top = stage_offsets(
-        [{"id": 9, "kind": "round_robin", "sortOrder": 1}], [_m(1, 9, 22, "A", "B")])
-    assert off_top == {9: 0}, off_top
-    # 淘汰赛不再返回 None（v2 的 elim=None 会整段丢弃淘汰赛）
-    assert off[203] == 20
+    meta = stage_meta(STAGES_SECOND)
+    assert meta[201] == {"kind": "round_robin", "name": "", "sortOrder": 1}
+    assert meta[202] == {"kind": "round_robin", "name": "", "sortOrder": 2}
+    assert meta[203] == {"kind": "elim", "name": "", "sortOrder": 3}
+    assert stage_meta([]) == {}
+
+
+async def test_parse_round_ref_no_space_legs():
+    from astrbot_plugin_whleague_revenue_system.services.formula import parse_round_ref
+
+    ref = parse_round_ref({}, "冠军杯半决赛次回合")
+    assert (ref.competition, ref.stage_id, ref.stage_round, ref.leg) == ("冠军杯", 7, 2, 2)
+    assert ref.label == "半决赛·次回合"
+    ref = parse_round_ref({}, "冠军杯半决赛首回合")
+    assert (ref.stage_id, ref.stage_round, ref.leg) == (7, 2, 1)
+    ref = parse_round_ref({}, "次级附加赛首回合")
+    assert (ref.stage_id, ref.stage_round, ref.leg) == (5, 1, 1)
+    ref = parse_round_ref({}, "冠军杯小组赛3")
+    assert (ref.stage_id, ref.stage_round, ref.leg) == (6, 3, 0)
+    ref = parse_round_ref({}, "顶级12")
+    assert (ref.stage_id, ref.stage_round) == (1, 12)
 
 
 async def test_map_rows_leg_walkover_tbd_bye():
@@ -91,20 +97,23 @@ async def test_map_rows_leg_walkover_tbd_bye():
     assert mapped["skipped"] == {"轮空": 1, "对手未定": 1, "淘汰赛未定": 1}, mapped["skipped"]
     rows = {r["tour_match_id"]: r for r in mapped["rows"]}
     assert set(rows) == {9101, 9102, 9110, 9103, 9104}
-    # stage offset：base R14 → 14；final R1 → 15、final R6 → 20（次级 15–20）；elim R1 → 21（21–22）
+    # stage/round 直取：base stage 14；final stage 内 1/6；elim stage 内 1
+    assert rows[9101]["stage_id"] == 201 and rows[9101]["stage_round"] == 14
     assert rows[9101]["round_no"] == 14
-    assert rows[9102]["round_no"] == 15
-    assert rows[9110]["round_no"] == 20
-    assert rows[9103]["round_no"] == 21 and rows[9103]["leg"] == 1
-    assert rows[9104]["leg"] == 2 and rows[9104]["round_no"] == 21
+    assert rows[9102]["stage_id"] == 202 and rows[9102]["stage_round"] == 1
+    assert rows[9110]["stage_id"] == 202 and rows[9110]["stage_round"] == 6
+    assert rows[9103]["stage_id"] == 203 and rows[9103]["stage_round"] == 1
+    assert rows[9103]["leg"] == 1
+    assert rows[9104]["leg"] == 2 and rows[9104]["stage_round"] == 1
+    assert rows[9102]["stage_name"] == "决赛"
+    assert rows[9103]["stage_name"] == "附加赛"
     # 展示保留 tour 原名；tournament_id/competition 随赛事传入
     assert rows[9101]["home_team"] == "勒沃库森" and rows[9101]["tour_match_id"] == 9101
     assert rows[9101]["tournament_id"] == 22 and rows[9101]["competition"] == "次级联赛"
     # 点球：elim 点球定胜负
     assert rows[9103]["result"] == "W" and rows[9103]["score"] == "2:2（点球 5:4）"
     assert rows[9104]["result"] == "L"
-    # 轮次换算表：本地 round_no → tour stage 内轮次（club weather-sync/fixtures 定位键）
-    assert mapped["round_map"] == {14: 14, 15: 1, 20: 6, 21: 1}, mapped["round_map"]
+    assert "round_map" not in mapped
 
 
 async def test_final_result_rules():
@@ -131,6 +140,7 @@ def _local_row(mid, tid, rnd, leg, home, away, tmid=None, score=None,
                result=None, tstatus="pending", week=None, day=None, mtime=None):
     return {
         "id": mid, "season_number": 9, "tournament_id": tid, "competition": "顶级联赛",
+        "stage_id": 1000 + tid, "stage_kind": "round_robin", "stage_round": rnd,
         "round_no": rnd, "leg": leg, "stage_name": "", "home_team": home,
         "away_team": away, "home_score": None, "away_score": None, "pen_home": None,
         "pen_away": None, "result": result, "score": score, "tour_status": tstatus,
@@ -142,6 +152,7 @@ def _local_row(mid, tid, rnd, leg, home, away, tmid=None, score=None,
 def _tour_row(mid, tid, rnd, home, away, leg=0, scheduled=True, score=None, tstatus="pending"):
     return {
         "tour_match_id": mid, "tournament_id": tid, "competition": "顶级联赛",
+        "stage_id": 1000 + tid, "stage_kind": "round_robin", "stage_round": rnd,
         "round_no": rnd, "leg": leg, "stage_name": "", "home_team": home,
         "away_team": away, "home_score": None, "away_score": None, "pen_home": None,
         "pen_away": None, "result": None, "score": score, "tour_status": tstatus,
@@ -211,7 +222,7 @@ async def test_plan_sync_conflicts_reversed_home_away():
     plan = plan_sync(tour, local)
     assert plan["ops"] == [], plan["ops"]
     assert plan["conflicts"] == [{
-        "competition": "顶级联赛", "round_no": 12, "leg": 0,
+        "competition": "顶级联赛", "stage_id": 1011, "stage_round": 12, "leg": 0,
         "home_team": "利物浦", "away_team": "巴塞罗那",
         "reason": "主客与本地相反，未覆盖",
     }], plan["conflicts"]
@@ -227,31 +238,6 @@ async def test_sync_equal_tour_unscheduled_tolerates_local_time():
     tour = [_tour_row(9001, 11, 12, "利物浦", "巴塞罗那", scheduled=False)]
     plan = plan_sync(tour, local)
     assert plan["ops"] == [] and plan["unchanged"] == 1 and plan["pending"] == 1, plan
-
-
-async def test_round_map_load_and_effective_round():
-    """M6 回归：换算表 kv 读写与 effective_round 回落。"""
-    tmp = tempfile.TemporaryDirectory()
-    try:
-        db = DatabaseManager(str(Path(tmp.name) / "rm.db"))
-        dao = StadiumDAO(db)
-        await db.init()
-        try:
-            await init_schema(db)
-            assert await load_round_map(dao) == {}, "无 kv 时应为空表"
-            await dao.set_config("tour_round_map", '{"22": {"15": 1, "20": 6}, "bad": "x"}')
-            m = await load_round_map(dao)
-            assert m == {22: {15: 1, 20: 6}}, m
-            assert effective_round(m, 22, 15) == 1
-            assert effective_round(m, 22, 20) == 6
-            # 不在表内/无该赛事/空表：原值回落（顶级 1–22、冠军杯小组 1–6 本就对齐）
-            assert effective_round(m, 22, 3) == 3
-            assert effective_round(m, 11, 12) == 12
-            assert effective_round({}, 22, 15) == 15
-        finally:
-            await db.close()
-    finally:
-        tmp.cleanup()
 
 
 async def test_apply_ops_update_keeps_local_time_when_tour_unscheduled():

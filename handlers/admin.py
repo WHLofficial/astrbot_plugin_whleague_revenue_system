@@ -5,7 +5,7 @@ from collections.abc import AsyncGenerator
 from astrbot.api import logger
 from astrbot.api.event import MessageEventResult
 
-from ..services.formula import parse_round_token
+from ..services.formula import parse_round_ref
 from ..services.weather_service import WeatherError
 
 
@@ -102,19 +102,19 @@ class AdminHandler:
             )
             return
         if len(parts) < 2:
-            yield event.plain_result("用法: /主场天气 <轮次>\n轮次支持前缀：顶级9/次级11/冠军3")
+            yield event.plain_result("用法: /主场天气 <轮次>\n轮次支持：顶级12 / 次级11 / 冠军3 / 冠军杯半决赛 / 冠军杯半决赛次回合")
             return
         try:
-            competition, round_no = parse_round_token(self._plugin.config_cache, parts[1])
+            ref = parse_round_ref(self._plugin.config_cache, parts[1])
         except ValueError as e:
             yield event.plain_result(str(e))
             return
-        result = await self._run(event, self._plugin.weather_service.forecast_round(round_no, competition))
+        result = await self._run(event, self._plugin.weather_service.forecast_round(ref))
         if "error" in result:
             yield event.plain_result(result["error"])
             return
         icons = {"晴": "☀️", "多云": "⛅", "雨": "🌧️", "雪": "❄️"}
-        lines = [f"🌤 第 {round_no} 轮({competition or '全部赛事'})天气预报"]
+        lines = [f"🌤 {result.get('label') or ref.label}天气预报"]
         for m in result["matches"]:
             mark = "（已定）" if m["existing"] else ""
             lines.append(f"· {m['home']}: {icons.get(m['weather'], '')}{m['weather']}{mark}")
@@ -129,20 +129,22 @@ class AdminHandler:
         if len(parts) < 4:
             yield event.plain_result("用法: /主场天气覆盖 <轮次> <主队> <天气>（晴/多云/雨/雪）")
             return
+        round_token = "".join(parts[1:-2])
+        home_team, weather_text = parts[-2], parts[-1]
         try:
-            competition, round_no = parse_round_token(self._plugin.config_cache, parts[1])
+            ref = parse_round_ref(self._plugin.config_cache, round_token)
         except ValueError as e:
             yield event.plain_result(str(e))
             return
         result = await self._run(
             event,
-            self._plugin.weather_service.set_weather(round_no, parts[2], parts[3], competition),
+            self._plugin.weather_service.set_weather(ref, home_team, weather_text),
         )
         if "error" in result:
             yield event.plain_result(result["error"])
             return
         yield event.plain_result(
-            f"☀️ 第 {round_no} 轮({competition or '全部赛事'})「{result['home']}」天气改为 {result['weather']}"
+            f"☀️ {ref.label}「{result['home']}」天气改为 {result['weather']}"
         )
 
     async def weather_push(self, event) -> AsyncGenerator[MessageEventResult, None]:

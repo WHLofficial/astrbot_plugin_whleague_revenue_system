@@ -13,7 +13,7 @@ from pathlib import Path
 from astrbot.api import logger
 
 from . import formula
-from .tour_sync import effective_round, load_round_map
+from .formula import RoundRef
 
 # 展示工作表配色
 HEADER_FILL = (177, 156, 217)
@@ -684,29 +684,55 @@ class ChartService:
             raise ChartError("无法确定当前赛季（本地 league_state 为空，先执行 /主场赛程同步）")
         return int(state["season_number"])
 
-    async def _round_matches(self, season: int, round_no: int,
-                             competition: str | None) -> list:
-        matches = await self._dao.get_round_matches(season, round_no, competition)
-        if not matches:
-            raise ChartError(f"第 {round_no} 轮({competition or '全部赛事'})还没有赛程")
-        return matches
+    async def _ref_rows(self, ref: RoundRef) -> tuple[int, list]:
+        """按 RoundRef 取赛程行：赛事 + stage + stage_round（leg 由调用方再分）。"""
+        season = await self._season()
+        texts = set(formula.competition_texts(ref.competition))
+        rows = [dict(m) for m in await self._dao.list_matches_by_season(season)]
+        if texts:
+            rows = [m for m in rows if m["competition"] in texts]
+        if ref.stage_id is not None:
+            rows = [m for m in rows if int(m["stage_id"]) == ref.stage_id]
+        if ref.stage_name:
+            rows = [m for m in rows if str(m.get("stage_name") or "") == ref.stage_name]
+        if ref.stage_round is not None:
+            rows = [m for m in rows if int(m["stage_round"]) == ref.stage_round]
+        if not rows:
+            raise ChartError(f"{ref.label}({ref.competition or '全部赛事'})还没有赛程")
+        return season, rows
 
-    async def _fixtures_for(self, matches: list, round_no: int) -> dict:
-        """按行上的 tournament_id 拉一轮 club 上座/球场，{matchId: fixture} 映射。
+    @staticmethod
+    def _legs_of(rows: list, ref: RoundRef) -> list[int]:
+        if ref.leg:
+            return [ref.leg]
+        legs = sorted({int(m["leg"] or 0) for m in rows if int(m["leg"] or 0) > 0})
+        return legs or [0]
 
-        club /api/fixtures 按 tour stage 内轮次（m.round）定位，本地 round_no 带
-        stage offset（次级 15+/冠军杯 7+），先经 tour_round_map 换算再拉。
-        无 tour_match_id 或 club 不可用时返回空映射（展示「—」，不阻塞出图）。
+    @staticmethod
+    def _leg_label(ref: RoundRef, leg: int) -> str:
+        if leg == 1:
+            return "首回合"
+        if leg == 2:
+            return "次回合"
+        return ""
+
+    async def _fixtures_for(self, matches: list, ref: RoundRef) -> dict:
+        """按赛事拉 club 上座/球场，{matchId: fixture} 映射。
+
+        club /api/fixtures 只按 tournament_id + round 定位，不认 stage；这里用
+        stage_round 拉一轮，再按本地 matchId 过滤（小组赛/淘汰赛同轮不会混场）。
         """
         from .club_sync import ClubSyncClient
         tids = {int(m["tournament_id"]) for m in matches if m["tournament_id"] is not None}
         if not tids:
             return {}
-        round_map = await load_round_map(self._dao)
+        round_no = ref.stage_round
+        if round_no is None:
+            round_no = max(int(m["stage_round"]) for m in matches)
         client = ClubSyncClient(self._cfg)
         fx_by_mid: dict = {}
         for tid in tids:
-            for f in await client.fetch_fixtures(tid, effective_round(round_map, tid, round_no)):
+            for f in await client.fetch_fixtures(tid, round_no):
                 fx_by_mid[f["matchId"]] = f
         return fx_by_mid
 
@@ -714,26 +740,64 @@ class ChartService:
         """本地球场名映射（club fixtures 缺球场名时回落）。"""
         return {s["team_name"]: s["name"] for s in await self._dao.list_stadiums()}
 
-    async def render_round_chart(self, round_no: int, competition: str | None = None) -> str:
-        """轮次统计图：本地已赛行 + club fixtures 按 matchId 映射上座。
+    async def render_round_charts(self, ref: RoundRef) -> list[str]:
+        """轮次统计图（按 leg 各一张）：本地已赛行 + club fixtures 按 matchId 映射上座。
 
         上座缺失显示「—」且不丢行；取消行显示「取消」不计入合计；
         全部未赛抛 ChartError「还没有赛果」；不按 window 过滤。
         """
-        season = await self._season()
-        matches = await self._round_matches(season, round_no, competition)
-        fx_by_mid = await self._fixtures_for(matches, round_no)
+        season, rows = await self._ref_rows(ref)
+        paths: list[str] = []
+        for leg in self._legs_of(rows, ref):
+            leg_rows = [m for m in rows if int(m["leg"] or 0) == leg] if leg else rows
+            paths.append(await self._render_round_chart_leg(season, ref, leg, leg_rows))
+        return paths
+
+    async def render_round_chart(self, round_no: int, competition: str | None = None) -> str:
+        """旧接口：单轮单图；新代码用 render_round_charts(RoundRef)。"""
+        ref = self._legacy_ref(round_no, competition)
+        paths = await self.render_round_charts(ref)
+        return paths[0]
+
+    @staticmethod
+    def _legacy_ref(round_no: int, competition: str | None) -> RoundRef:
+        stage_id = None
+        stage_round = int(round_no)
+        label = f"第{round_no}轮"
+        if competition == "顶级联赛":
+            # 顶级只有一个 stage；不写死 1，兼容自定义 tournament_id/测试库
+            stage_id = None
+        elif competition == "次级联赛":
+            # 旧接口按合成 round_no 查；次级多 stage 同 round 的歧义由新命令消除
+            stage_id = None
+        elif competition == "冠军杯":
+            if 1 <= stage_round <= 3:
+                stage_id = 6
+                label = f"小组赛·第{stage_round}轮"
+            elif 4 <= stage_round <= 6:
+                stage_id = 7
+                name = {4: "1/4决赛", 5: "半决赛", 6: "决赛"}[stage_round]
+                stage_round -= 3
+                label = name
+        return RoundRef(competition, stage_id, None, stage_round, 0, label)
+
+    async def _render_round_chart_leg(
+        self, season: int, ref: RoundRef, leg: int, matches: list
+    ) -> str:
+        fx_by_mid = await self._fixtures_for(matches, ref)
         stadiums = await self._stadium_names()
-        comp_label = competition or "全部赛事"
+        comp_label = ref.competition or "全部赛事"
+        leg_label = self._leg_label(ref, leg)
+        head_label = ref.label + (f"·{leg_label}" if leg_label and not ref.label.endswith(leg_label) else "")
 
         rows, total, counted, played_count = _round_rows(matches, fx_by_mid, stadiums)
         if played_count == 0:
-            raise ChartError(f"第 {round_no} 轮({competition or '全部赛事'})还没有赛果")
+            raise ChartError(f"{head_label}({comp_label})还没有赛果")
         avg = total / counted if counted else 0
         season_label = await self._dao.season_label(season)
         subtitle = f"{season_label} · 共 {played_count} 场"
-        title = f"WHL {season_label} {comp_label}现场观众统计（第{round_no}轮）"
-        header_fill, header_text = COMPETITION_COLORS.get(competition, DEFAULT_COMPETITION_COLOR)
+        title = f"WHL {season_label} {comp_label}现场观众统计（{head_label}）"
+        header_fill, header_text = COMPETITION_COLORS.get(ref.competition, DEFAULT_COMPETITION_COLOR)
         headers = [
             ("周", 90, "c"), ("天", 70, "c"), ("星期", 80, "c"), ("时间", 110, "c"),
             ("天气", 90, "c"), ("主队", 180, "l"), ("比分", 130, "c"),
@@ -741,7 +805,8 @@ class ChartService:
             ("观众人数", 140, "r"), ("上座率", 110, "r"),
         ]
         totals_strip = build_totals_strip(total, avg)
-        out = self.charts_dir / f"round_s{season}_{_fs_safe(comp_label)}_r{round_no}.png"
+        tag = f"{ref.stage_name or ''}{ref.stage_round or ''}{('L' + str(leg)) if leg else ''}"
+        out = self.charts_dir / f"round_s{season}_{_fs_safe(comp_label)}_{_fs_safe(tag)}.png"
         try:
             _draw_table(title, subtitle, headers, rows, totals_strip, str(out),
                         header_fill=header_fill, header_text=header_text)
@@ -755,13 +820,28 @@ class ChartService:
 
     # ─── 轮次对阵 + 天气预报合成图（上半对阵、下半天气） ─────
 
+    async def render_round_preview_charts(self, ref: RoundRef) -> list[str]:
+        """轮次预告图（按 leg 各一张）：本地 matches+stadium，不调 club fixtures。"""
+        season, rows = await self._ref_rows(ref)
+        paths: list[str] = []
+        for leg in self._legs_of(rows, ref):
+            leg_rows = [m for m in rows if int(m["leg"] or 0) == leg] if leg else rows
+            paths.append(await self._render_round_preview_leg(season, ref, leg, leg_rows))
+        return paths
+
     async def render_round_preview_chart(self, round_no: int, competition: str | None = None) -> str:
-        """轮次预告图：本地 matches+stadium，不调 club fixtures；已赛行追加比分列。"""
-        season = await self._season()
-        matches = await self._round_matches(season, round_no, competition)
+        """旧接口：单轮单图；新代码用 render_round_preview_charts(RoundRef)。"""
+        paths = await self.render_round_preview_charts(self._legacy_ref(round_no, competition))
+        return paths[0]
+
+    async def _render_round_preview_leg(
+        self, season: int, ref: RoundRef, leg: int, matches: list
+    ) -> str:
         matches = sorted((dict(m) for m in matches), key=match_sort_key)
-        header_fill, header_text = COMPETITION_COLORS.get(competition, DEFAULT_COMPETITION_COLOR)
-        comp_label = competition or "全部赛事"
+        header_fill, header_text = COMPETITION_COLORS.get(ref.competition, DEFAULT_COMPETITION_COLOR)
+        comp_label = ref.competition or "全部赛事"
+        leg_label = self._leg_label(ref, leg)
+        head_label = ref.label + (f"·{leg_label}" if leg_label and not ref.label.endswith(leg_label) else "")
         stadiums = await self._stadium_names()
 
         sched_rows, wx_rows, wx_colors = [], [], []
@@ -794,7 +874,6 @@ class ChartService:
             sum(w for _, w, _ in sched_headers) + pad * 2,
             sum(w for _, w, _ in wx_headers) + pad * 2,
         )
-        # 高度按实际绘制范围计算（两区块 + 间隙），不额外留底
         content = pad + title_h + sub_h + gap + header_h + n * row_h
         height = content + 10 + content
 
@@ -804,17 +883,18 @@ class ChartService:
         img = Image.new("RGB", (width * S, height * S), BG)
         dr = ImageDraw.Draw(img)
         season_label = await self._dao.season_label(season)
-        title1 = f"WHL {season_label} {comp_label} 第{round_no}轮 对阵表"
+        title1 = f"WHL {season_label} {comp_label} {head_label} 对阵表"
         subtitle1 = f"{season_label} · 共 {n} 场"
         y = _draw_table_block(dr, 0, width, title1, subtitle1, sched_headers,
                               sched_rows, None, header_fill, header_text, scale=S)
         title2 = "天气预报"
-        subtitle2 = f"第 {round_no} 轮({comp_label}) · 未预报显示灰色「待预报」"
+        subtitle2 = f"{head_label}({comp_label}) · 未预报显示灰色「待预报」"
         _draw_table_block(dr, y + 10 * S, width, title2, subtitle2, wx_headers,
                           wx_rows, None, header_fill, header_text, row_colors=wx_colors, scale=S)
         img = img.resize((width, height), Image.LANCZOS)
 
-        out = self.charts_dir / f"preview_s{season}_{_fs_safe(comp_label)}_r{round_no}.png"
+        tag = f"{ref.stage_name or ''}{ref.stage_round or ''}{('L' + str(leg)) if leg else ''}"
+        out = self.charts_dir / f"preview_s{season}_{_fs_safe(comp_label)}_{_fs_safe(tag)}.png"
         try:
             img.save(out)
         except ChartError:
@@ -837,6 +917,10 @@ class ChartService:
         # 库内文本等价集匹配：v2 迁移行「联赛」= v3「顶级联赛」（competition_texts）
         comp_texts = set(formula.competition_texts(competition))
         rows = [dict(m) for m in all_rows if m["competition"] in comp_texts]
+        # 只取联赛阶段（顶级最低 stage / 次级预赛最低 stage）；杯赛/附加赛/冠军组不计积分
+        # 不写死 1/2：兼容自定义 tournament_id/测试库的 stage 回退值。
+        league_stage = min(int(m["stage_id"]) for m in rows)
+        rows = [m for m in rows if int(m["stage_id"]) == league_stage]
         if not rows:
             raise ChartError(f"{season} 赛季 {competition} 还没有赛程，先执行 /主场赛程同步")
 
@@ -845,25 +929,21 @@ class ChartService:
             raise ChartError(f"{season} 赛季 {competition} 还没有赛果")
 
         # 当轮场均上座柱：club fixtures 每轮一次（fetch_fixtures 内 10 分钟缓存）；
-        # 拉取轮次经 tour_round_map 换算成 tour stage 内轮次（club 的定位键），
-        # 且只统计 matchId 命中本轮本地行的场次——换算后 base 轮 3 与 final 轮 3
-        # 都拉 (tid,3)，不按本轮行过滤会把另一阶段的同轮场次混进场均
+        # v16 直接按 stage_round 拉取（club 的定位键），且只统计 matchId 命中本轮本地行
+        # 的场次——同一 stage_round 已经由 stage 维度隔离，不会混入另一阶段同轮场次。
         from .club_sync import ClubSyncClient
         tids = {int(m["tournament_id"]) for m in rows if m["tournament_id"] is not None}
         tmid_by_round: dict[int, set] = {}
         for m in rows:
             if m["tour_match_id"] is not None:
                 tmid_by_round.setdefault(int(m["round_no"]), set()).add(int(m["tour_match_id"]))
-        round_map = await load_round_map(self._dao)
         client = ClubSyncClient(self._cfg)
         bars: dict[int, float] = {}
         for rnd in range(1, max_round + 1):
             ids = tmid_by_round.get(rnd) or set()
             atts = []
             for tid in tids:
-                for f in await client.fetch_fixtures(
-                    tid, effective_round(round_map, tid, rnd)
-                ):
+                for f in await client.fetch_fixtures(tid, rnd):
                     if f.get("attendance") is None:
                         continue
                     if ids and f["matchId"] not in ids:

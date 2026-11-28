@@ -280,12 +280,11 @@ async def test_sync_weather_preview_no_request_no_write():
         await env.teardown()
 
 
-async def test_sync_weather_only_current_season_and_round_conversion():
-    """M3/M6 回归：只推当前赛季；roundNo 经换算表转为 tour stage 内轮次。
+async def test_sync_weather_only_current_season_and_stage_round():
+    """M3 回归：只推当前赛季；roundNo 直接用 stage_round（v16 不再查换算表）。
 
     旧实现推全部赛季的已预报场次（覆盖 club 旧季记录/全部 unmatched），且直接推
-    带 stage offset 的本地 round_no（club 按 tour 的 m.round 定位，次级 15+/冠军杯
-    7+ 必 unmatched）。
+    带 stage offset 的本地 round_no；v16 的 round_no 是 stage_round 镜像，可直接推。
     """
     calls, restore = install_fake_aiohttp([(200, '{"ok":true,"verdicts":[]}')])
     env = await _sync_env()
@@ -295,8 +294,6 @@ async def test_sync_weather_only_current_season_and_round_conversion():
                                    tour_match_id=55)
         old_row = await env.db.fetchone("SELECT id FROM matches WHERE tour_match_id=55")
         await env.dao.set_match_weather_by_id(old_row["id"], "雨", 0.85)
-        # 换算表：tid=11 的本地第 12 轮 = tour stage 内第 3 轮（offset 场景）
-        await env.dao.set_config("tour_round_map", '{"11": {"12": 3}}')
         # 迁移行文本「联赛」推送时归一为「顶级联赛」（club 只认三类标准名，原样推必 400）
         await env.db.execute(
             "UPDATE matches SET competition='联赛' WHERE tour_match_id=102"
@@ -307,7 +304,7 @@ async def test_sync_weather_only_current_season_and_round_conversion():
         assert result["totals"]["rounds"] == 1 and result["totals"]["matches"] == 2
         assert len(calls) == 1, "旧赛季场次不得产生推送"
         payload = json.loads(calls[0]["data"].decode("utf-8"))
-        assert payload["season"] == 9 and payload["roundNo"] == 3, payload
+        assert payload["season"] == 9 and payload["roundNo"] == 12, payload
         assert {i["home"] for i in payload["items"]} == {"利物浦", "纽卡斯尔联"}
         # 回显点名跳过数
         from astrbot_plugin_whleague_revenue_system.handlers.admin import AdminHandler

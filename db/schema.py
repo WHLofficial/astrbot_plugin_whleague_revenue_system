@@ -1,18 +1,20 @@
-"""schema v15：展示插件自包含结构（5 张核心表）+ v12–v14 迁移。
+"""schema v16：展示插件自包含结构（5 张核心表），stage/round/leg 分离。
 
-v15 起不再保留 v1–v14 的增量迁移链：
-- 全新安装直接建 5 张表（matches / stadium / league_state / admins / plugin_config）。
-- 存量库仅支持 v12–v14 → v15 一次性重建；version < 12 报错要求先升到 v2.14，
-  version > 15 或非法值直接报错，不再静默改写。
-迁移流程：PRAGMA foreign_keys=OFF → BEGIN IMMEDIATE → 重建 matches/stadium/league_state
-→ 删 16 张旧表 → 写 schema_version=15 → COMMIT → PRAGMA foreign_keys=ON；失败回滚。
+v16 在 v15 的 5 表结构上把「赛事阶段」和「阶段内轮次」拆开：
+- matches 增加 stage_id / stage_kind / stage_round；round_no 保留为 stage_round 的兼容镜像；
+- 唯一键改为 (season, tournament, stage_id, stage_round, leg, home, away)，
+  冠军杯不再用合成 round_no（不再有 4/5/6），小组赛与淘汰赛可各自从 1 开始；
+- v12–v14 → v15 的一次性迁移仍保留；v15 → v16 只重建 matches，其它表不动；
+- version < 12 报错要求先升到 v2.14，version > 16 或非法值直接报错。
+迁移流程：PRAGMA foreign_keys=OFF → BEGIN IMMEDIATE → 重建 matches → 写 schema_version=16
+→ COMMIT → PRAGMA foreign_keys=ON；失败回滚。
 """
 
 import re
 
 from astrbot.api import logger
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 SQL_CREATE_TABLES = r"""
 CREATE TABLE IF NOT EXISTS matches (
@@ -20,7 +22,10 @@ CREATE TABLE IF NOT EXISTS matches (
     season_number INTEGER NOT NULL,
     tournament_id INTEGER NOT NULL,
     competition TEXT NOT NULL,          -- 顶级联赛/次级联赛/冠军杯（展示文本，与 tournament_id 并存）
-    round_no INTEGER NOT NULL,
+    stage_id INTEGER NOT NULL,          -- tour stage id
+    stage_kind TEXT NOT NULL,           -- round_robin/group/elim/playoff
+    stage_round INTEGER NOT NULL,       -- 阶段内轮次，从 1 开始
+    round_no INTEGER NOT NULL,          -- 兼容镜像：等于 stage_round
     leg INTEGER NOT NULL DEFAULT 0,     -- 0=单场，1/2=两回合
     stage_name TEXT NOT NULL DEFAULT '',
     home_team TEXT NOT NULL,
@@ -41,10 +46,10 @@ CREATE TABLE IF NOT EXISTS matches (
     tour_match_id INTEGER,
     synced_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-    UNIQUE(season_number, tournament_id, round_no, leg, home_team, away_team)
+    UNIQUE(season_number, tournament_id, stage_id, stage_round, leg, home_team, away_team)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_matches_tour ON matches(tour_match_id) WHERE tour_match_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_matches_round ON matches(season_number, tournament_id, round_no, leg);
+CREATE INDEX IF NOT EXISTS idx_matches_round ON matches(season_number, tournament_id, stage_id, stage_round, leg);
 CREATE INDEX IF NOT EXISTS idx_matches_home ON matches(home_team);
 
 CREATE TABLE IF NOT EXISTS stadium (
@@ -137,6 +142,70 @@ CREATE TABLE matches (
 )
 """
 
+_MATCHES_DDL_V16 = """
+CREATE TABLE matches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    season_number INTEGER NOT NULL,
+    tournament_id INTEGER NOT NULL,
+    competition TEXT NOT NULL,
+    stage_id INTEGER NOT NULL,
+    stage_kind TEXT NOT NULL,
+    stage_round INTEGER NOT NULL,
+    round_no INTEGER NOT NULL,
+    leg INTEGER NOT NULL DEFAULT 0,
+    stage_name TEXT NOT NULL DEFAULT '',
+    home_team TEXT NOT NULL,
+    away_team TEXT NOT NULL,
+    home_score INTEGER,
+    away_score INTEGER,
+    pen_home INTEGER,
+    pen_away INTEGER,
+    result TEXT,
+    score TEXT,
+    tour_status TEXT NOT NULL DEFAULT 'pending',
+    walkover_side TEXT,
+    weather TEXT,
+    wx_coef REAL,
+    week_no INTEGER,
+    day_no INTEGER,
+    match_time TEXT,
+    tour_match_id INTEGER,
+    synced_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    UNIQUE(season_number, tournament_id, stage_id, stage_round, leg, home_team, away_team)
+)
+"""
+
+# v16：旧 round_no → (stage_id, stage_kind, stage_round, stage_name) 的迁移口径。
+# 旧行没有 stage_id，只能按 tournament + 旧 offset 映射回阶段；迁移只做一次，
+# 之后同步全部以 tour 的 stageId/round 为准，不再依赖 offset。
+_CUP_ELIM_NAMES = {1: "1/4决赛", 2: "半决赛", 3: "决赛"}
+
+
+def _stage_v16(tournament_id: int, round_no: int, stage_name: str = "") -> tuple[int, str, int, str]:
+    tid = int(tournament_id)
+    rnd = int(round_no)
+    old_name = str(stage_name or "").strip()
+    if tid == 1:
+        return 1, "round_robin", rnd, old_name or "联赛"
+    if tid == 2:
+        if rnd <= 14:
+            return 2, "round_robin", rnd, old_name or "预赛阶段"
+        if rnd <= 20:
+            return 3, "round_robin", rnd - 14, old_name or "冠军组"
+        if rnd <= 26:
+            return 4, "round_robin", rnd - 20, old_name or "挑战组"
+        return 5, "elim", rnd - 26, old_name or "附加赛"
+    if tid == 3:
+        if rnd <= 3:
+            return 6, "group", rnd, "小组赛"
+        stage_round = rnd - 3
+        return 7, "elim", stage_round, _CUP_ELIM_NAMES.get(stage_round, f"淘汰赛第{stage_round}轮")
+    # 未知赛事（测试/自定义导入）：给一个与已知 stage 1–7 不冲突的稳定 stage_id，
+    # 不做 offset 推断，round_no 直接作为 stage_round。生产三赛事仍走上面的显式映射。
+    return 1000 + tid, "round_robin", rnd, old_name or "常规赛"
+
+
 _SCORE_RE = re.compile(r"^\s*(\d+)\s*[:：]\s*(\d+)")
 _PEN_RE = re.compile(r"点球\s*(\d+)\s*[:：]\s*(\d+)")
 
@@ -215,7 +284,7 @@ async def init_schema(db_manager):
             )
         if current < 12:
             raise RuntimeError(
-                f"数据库 schema 版本 {current} 过旧（v15 自包含迁移仅支持 v12–v14）："
+                f"数据库 schema 版本 {current} 过旧（v16 自包含迁移仅支持 v12 起）："
                 "请先升级插件到 2.14 完成旧版迁移，再升级到当前版本。"
             )
         if current == SCHEMA_VERSION:
@@ -223,9 +292,13 @@ async def init_schema(db_manager):
             await db.executescript(SQL_CREATE_TABLES)
             await db.commit()
             return
-        # 12 <= current < 15
-        await _migrate_v15(db, current)
-        logger.info("Database schema migrated %d -> %d.", current, SCHEMA_VERSION)
+        if current < 15:
+            await _migrate_v15(db, current)
+            current = 15
+        if current < 16:
+            await _migrate_v16(db)
+            current = 16
+        logger.info("Database schema migrated -> %d.", current)
 
 
 async def _table_columns(db, table: str) -> set:
@@ -408,10 +481,85 @@ async def _migrate_v15(db, current_version: int) -> None:
             for name in _V15_DROP_TABLES:
                 await db.execute(f"DROP TABLE IF EXISTS {name}")
 
-            # 7) 写 schema_version=15（与数据变更同一事务）
+            # 7) 写 schema_version=15（随后由 _migrate_v16 升到 16）
             await db.execute(
                 "UPDATE plugin_config SET value=? WHERE key='schema_version'",
-                (str(SCHEMA_VERSION),),
+                ("15",),
+            )
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+    finally:
+        await db.execute("PRAGMA foreign_keys=ON")
+
+
+async def _migrate_v16(db) -> None:
+    """v15 -> v16：只重建 matches，补 stage_id/stage_kind/stage_round 并换唯一键。
+
+    v15 的 round_no 在冠军杯是 stage offset 合成值（4/5/6），v16 把它还原成
+    阶段内轮次（stage_round 1/2/3）；round_no 列保留为 stage_round 的兼容镜像。
+    迁移只处理一次，之后同步全部以 tour 的 stageId/round 为准。
+    """
+    await db.execute("PRAGMA foreign_keys=OFF")
+    try:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            await db.execute("ALTER TABLE matches RENAME TO matches_old_v16")
+            await db.execute(_MATCHES_DDL_V16)
+            old_cols = await _table_columns(db, "matches_old_v16")
+
+            def old_col(name: str, default: str = "NULL") -> str:
+                return name if name in old_cols else default
+
+            cur = await db.execute(
+                "SELECT id, season_number, tournament_id, competition, round_no, leg, "
+                f"stage_name, home_team, away_team, home_score, away_score, pen_home, "
+                f"pen_away, result, score, tour_status, walkover_side, weather, wx_coef, "
+                f"week_no, day_no, match_time, tour_match_id, synced_at, created_at "
+                "FROM matches_old_v16 ORDER BY id"
+            )
+            try:
+                rows = await cur.fetchall()
+            finally:
+                await cur.close()
+
+            for r in rows:
+                stage_id, stage_kind, stage_round, stage_name = _stage_v16(
+                    int(r["tournament_id"]), int(r["round_no"]), str(r["stage_name"] or "")
+                )
+                await db.execute(
+                    "INSERT INTO matches (id, season_number, tournament_id, competition, "
+                    "stage_id, stage_kind, stage_round, round_no, leg, stage_name, "
+                    "home_team, away_team, home_score, away_score, pen_home, pen_away, "
+                    "result, score, tour_status, walkover_side, weather, wx_coef, "
+                    "week_no, day_no, match_time, tour_match_id, synced_at, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                    "?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        int(r["id"]), int(r["season_number"]), int(r["tournament_id"]),
+                        str(r["competition"]), stage_id, stage_kind, stage_round, stage_round,
+                        int(r["leg"] or 0), stage_name, str(r["home_team"]), str(r["away_team"]),
+                        r["home_score"], r["away_score"], r["pen_home"], r["pen_away"],
+                        r["result"], r["score"], str(r["tour_status"] or "pending"),
+                        r["walkover_side"], r["weather"], r["wx_coef"], r["week_no"],
+                        r["day_no"], r["match_time"], r["tour_match_id"], r["synced_at"],
+                        r["created_at"],
+                    ),
+                )
+
+            await db.execute("DROP TABLE matches_old_v16")
+            await db.execute(
+                "CREATE UNIQUE INDEX uq_matches_tour ON matches(tour_match_id) "
+                "WHERE tour_match_id IS NOT NULL"
+            )
+            await db.execute(
+                "CREATE INDEX idx_matches_round ON matches(season_number, tournament_id, "
+                "stage_id, stage_round, leg)"
+            )
+            await db.execute("CREATE INDEX idx_matches_home ON matches(home_team)")
+            await db.execute(
+                "UPDATE plugin_config SET value='16' WHERE key='schema_version'"
             )
             await db.commit()
         except BaseException:

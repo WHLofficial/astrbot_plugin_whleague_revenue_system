@@ -1,6 +1,6 @@
 # WHL 展示插件（astrbot_plugin_whleague_revenue_system）
 
-WHL 展示插件 v3.0.0：只保留**赛程/赛果、天气、三张图、帮助**。
+WHL 展示插件 v3.1.0：只保留**赛程/赛果、天气、三张图、帮助**。
 
 - 赛程/赛果以 **tour** 为唯一真源（`/主场赛程同步` 手动触发，不自动轮询）；
 - 赛季由 **club 当前赛季**自动驱动（`/api/seasons/current`）；
@@ -33,8 +33,8 @@ WHL 展示插件 v3.0.0：只保留**赛程/赛果、天气、三张图、帮助
 | `/主场天气覆盖 <轮次> <主队> <天气>` | 手改单场天气并按新类型重抽系数 |
 | `/主场天气推送 [预览]` | 只推已有天气到 club（`{season, competition, roundNo, items}`，HMAC 签名）；预览=只算不发；**不订正任何旧账** |
 
-**轮次支持前缀**：`顶级12` / `次级11` / `冠军3` / 纯数字（默认全部赛事）。不再使用
-`round_names` 做 token→round 分配，`round_no` 直接使用 tour 轮次。
+**轮次写法**：`顶级12` / `次级11` / `冠军3` / `冠军杯半决赛` / `冠军杯半决赛次回合`（无空格连写）；
+两回合轮次会各出一张图。`round_no` 是 `stage_round` 的兼容镜像，不再使用 `round_names` 或跨阶段 offset。
 
 ## 二、数据流
 
@@ -75,21 +75,20 @@ club /api/fixtures?tournament_id=&round=
 | `backup_time` | `04:00` | 备份时间（宿主本地时区 HH:MM） |
 | `backup_keep_count` | `30` | 备份保留份数 |
 
-## 四、数据与迁移（schema 15）
+## 四、数据与迁移（schema 16）
 
 - 数据库 `data/plugin_data/astrbot_plugin_whleague_revenue_system/revenue_system.db`，
   每日 04:00 自动 `VACUUM` 备份（`backup/` 目录，保留份数可配）。
-- **schema v15**：仅 5 张表（`matches` / `stadium` / `league_state` / `admins` / `plugin_config`）。
-- 自包含迁移只支持 **v12–v14 → v15**：`season_number 2→9`、`competition` 文本→`tournament_id`
-  （联赛→1 / 顶级联赛→1 / 次级联赛→2 / 冠军杯→3）、`leg=0`、比分串解析（`2:1` /
-  `2:1（点球 4:2）`）、`tour_status=finished if result else pending`、
-  `tour_match_id` 重复保留最小 id；丢弃 window_seq/attendance/ticket_revenue/commercial/broadcast/kickoff_source；
-  删除 16 张旧表（market_offers、event_choices、events_log、window_summaries、window_fans_log、
-  revenue_transactions、club_balance、naming_rights、brand_pool、market_rounds、event_pool、
-  stadium_facilities、venue_bookings、influence_history、season_names、round_names）。
+- **schema v16**：仅 5 张表（`matches` / `stadium` / `league_state` / `admins` / `plugin_config`）。
+  `matches` 用 `stage_id + stage_kind + stage_round` 表达 tour 阶段内轮次；`round_no` 是
+  `stage_round` 的兼容镜像；唯一键 `(season_number, tournament_id, stage_id, stage_round, leg, home_team, away_team)`。
+- 自包含迁移支持 **v12–v15 → v16**：先跑 v15（season 2→9、`competition`→`tournament_id`、
+  比分串解析、删除 16 张旧表），再跑 v16（补齐 stage 字段、重建唯一键与索引）。
 - **升级前务必备份**（脚本自动 `VACUUM INTO` 或手动拷贝库文件）；`version < 12` 需先升到 2.14；
-  `version > 15` 或非法值直接报错，不再静默改写。
-- 迁移后核对：`schema_version=15`、表数=5、`season=9`、`tournament_id` 分布 66/40/30。
+  `version > 16` 或非法值直接报错，不再静默改写。
+- 迁移后核对：`schema_version=16`、表数=5、`stage 字段无 NULL`、`round_no == stage_round`、
+  `season=9`、`tournament_id` 分布与源库一致。
+- 生产副本演练：`python scripts/rehearse_v16.py <生产库副本> --expect-matches N --expect-season 9`。
 
 ## 五、三张图
 
@@ -107,13 +106,13 @@ python -m tests.s8_charts      # 单模块
 ```
 
 测试以 stub 桩替代 astrbot 运行时（`tests/stubs.py`），不依赖 AstrBot 进程；
-TestEnv 只装配 4 个服务（TourSync/Weather/Backup/Chart）+ 临时 v15 库。
+TestEnv 只装配 4 个服务（TourSync/Weather/Backup/Chart）+ 临时 v16 库。
 
 ## 七、从 2.x 升级（破坏性变更）
 
 - 命令 **40+ → 8**：赛程导入/赛果录入/推进/结算/事件/品牌/市场/冠名/档期/财务/设施/发放/
   改名/赛季命名/配置/管理等全部下线；账本与经营数据留在旧库备份中，不再迁移。
-- 数据库 **schema 15**：删 16 张表（见上）；升级前务必备份。
+- 数据库 **schema 16**：删 16 张表（见上）；升级前务必备份。
 - 配置 **84 → 11 键**：`club_sync_season`/`tour_sync_season` 及全部经营参数删除；
   赛季号由 club 当前赛季驱动，不再需要赛季换算配置。
 - 天气推送**不再订正旧账**：上座/票房结算全部在 club 侧。

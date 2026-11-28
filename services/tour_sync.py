@@ -13,8 +13,9 @@
 - 结果：只 finished 落终局比分；live 仅更新 tour_status；result 主队视角 W/D/L/C；
   小组/联赛点球仍按平局（pen 只展示），淘汰赛点球定胜负；walkoverSide → result='C'、
   score='弃权'；tour 改判时 finished 每次覆盖本地比分/结果；两回合不本地算总比分；
-- 本地 round_no（= stage offset + tour.round）与 club 定位键（tour stage 内 m.round）
-  的换算表随同步落 kv（tour_round_map），天气推送/上座拉取按换算后的轮次定位。
+- 行映射使用 tour 的 stageId + stage 内 round，落 stage_id/stage_kind/stage_round；
+  round_no 是 stage_round 的兼容镜像，不再合成跨阶段 offset，也不再有换算表；
+  天气推送/上座拉取直接用 stage_round 定位。
 """
 
 import json
@@ -26,9 +27,6 @@ from astrbot.api import logger
 PUBLIC_TOURNAMENT = "/api/public/tournaments"
 _TIMEOUT_SECONDS = 15.0
 
-# 本地 round_no → tour stage 内轮次 的换算表（plugin_config kv；JSON 键一律字符串）
-TOUR_ROUND_MAP_KEY = "tour_round_map"
-
 # 本地 competition 名（club 当前赛季映射给出，此处仅作展示域校验）
 COMPETITIONS = ("顶级联赛", "次级联赛", "冠军杯")
 
@@ -36,7 +34,8 @@ _CPU_RE = re.compile(r"[（(]\s*cpu\s*[)）]", re.IGNORECASE)
 
 # 同步行展示字段（比对与写库共用；比对时排除 synced_at 本身）
 _SYNC_FIELDS = (
-    "tournament_id", "round_no", "leg", "stage_name", "home_team", "away_team",
+    "tournament_id", "stage_id", "stage_kind", "stage_round", "round_no", "leg",
+    "stage_name", "home_team", "away_team",
     "home_score", "away_score", "pen_home", "pen_away", "result", "score",
     "tour_status", "walkover_side", "week_no", "day_no", "match_time",
     "tour_match_id",
@@ -53,33 +52,19 @@ def normalize_team(name) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def stage_offsets(stages: list, matches: list) -> dict:
-    """按 stage 顺序累计前面各阶段的实际最大轮次：stageId → offset。
-
-    round_no = offset + tour.round。次级 base→final→playoff 的 offset 为
-    0/14/20（base 实际 14 轮、final 6 轮），冠军杯 group→elim 为 0/6，
-    顶级单阶段为 0；淘汰赛同样获得偏移（v3 起淘汰赛不再整段丢弃）。
-    """
-    max_round: dict = {}
-    for m in matches or []:
-        sid = m.get("stageId")
-        r = m.get("round")
-        if sid is None or r is None:
-            continue
-        try:
-            r = int(r)
-        except (TypeError, ValueError):
-            continue
-        max_round[sid] = max(max_round.get(sid, 0), r)
-
-    offsets: dict = {}
-    acc = 0
-    for s in sorted(stages or [], key=lambda x: (x.get("sortOrder") or 0)):
+def stage_meta(stages: list) -> dict:
+    """stageId → {kind, name, sortOrder}；v16 起不再用 offset 合成 round_no。"""
+    out: dict = {}
+    for s in stages or []:
         sid = s.get("id")
-        if sid is not None:
-            offsets[sid] = acc
-        acc += max_round.get(sid, 0)
-    return offsets
+        if sid is None:
+            continue
+        out[int(sid)] = {
+            "kind": str(s.get("kind") or ""),
+            "name": str(s.get("name") or ""),
+            "sortOrder": int(s.get("sortOrder") or 0),
+        }
+    return out
 
 
 def final_result(m: dict, is_elim: bool) -> dict:
@@ -123,24 +108,39 @@ def final_result(m: dict, is_elim: bool) -> dict:
     return out
 
 
+def _stage_name(tournament_id: int, stage_id: int, stage_round: int, raw: str = "") -> str:
+    """阶段展示名：优先 tour 的 stageName；没有就按 tournament/stage 生成。"""
+    name = str(raw or "").strip()
+    if name:
+        return name
+    tid, sid, rnd = int(tournament_id), int(stage_id), int(stage_round)
+    if tid == 1:
+        return "联赛"
+    if tid == 2:
+        return {2: "预赛阶段", 3: "冠军组", 4: "挑战组", 5: "附加赛"}.get(sid, f"阶段{sid}")
+    if tid == 3:
+        if sid == 6:
+            return "小组赛"
+        return {1: "1/4决赛", 2: "半决赛", 3: "决赛"}.get(rnd, f"淘汰赛第{rnd}轮")
+    return f"阶段{sid}"
+
+
 def map_tournament_rows(tournament_id: int, competition: str, stages: list, matches: list) -> dict:
     """tour 一个赛事的 matches → 待落库行 + 跳过分类（轮空/对手未定/淘汰赛未定）。
 
-    未排时刻的行也返回（week/day/time 为 None，tour 是赛程结构真源，本地缺行要补建）。
-    round_map：{round_no: tour stage 内轮次}——club weather-sync / fixtures 按
-    tour 的 m.round 定位，推送/拉取需用换算后的轮次（设计 §5.2 offset 的逆映射）。
+    v16：直接使用 tour 的 stageId + stage 内 round，不再合成 offset round_no。
+    round_no 列保留为 stage_round 的兼容镜像；两回合仍各 leg 一行。
     """
-    offsets = stage_offsets(stages, matches)
-    elim_ids = {s.get("id") for s in stages or [] if s.get("kind") == "elim"}
+    stage_by_id = stage_meta(stages)
+    elim_ids = {int(s.get("id")) for s in stages or [] if s.get("id") is not None and s.get("kind") == "elim"}
     rows, skipped = [], {"轮空": 0, "对手未定": 0, "淘汰赛未定": 0}
-    round_map: dict = {}
     for m in matches or []:
         sid = m.get("stageId")
         r = m.get("round")
-        if sid is None or sid not in offsets or r is None:
-            # 阶段/轮次缺失的异常行：无处挂靠，不落库
+        if sid is None or int(sid) not in stage_by_id or r is None:
             skipped["对手未定"] += 1
             continue
+        sid, stage_round = int(sid), int(r)
         note = str(m.get("note") or "")
         if "轮空" in note:
             skipped["轮空"] += 1
@@ -156,17 +156,21 @@ def map_tournament_rows(tournament_id: int, competition: str, stages: list, matc
         week, day, mtime = m.get("kickoffWeek"), m.get("kickoffDay"), m.get("kickoffTime")
         scheduled = week is not None and day is not None and mtime
         leg = int(m["leg"]) if m.get("leg") is not None else 0
-        res = final_result(m, is_elim=sid in elim_ids)
+        meta = stage_by_id[sid]
+        kind = meta["kind"] or ("elim" if sid in elim_ids else "round_robin")
+        res = final_result(m, is_elim=kind == "elim")
         walkover = m.get("walkoverSide")
-        round_no = int(r) + offsets[sid]
-        round_map[round_no] = int(r)
+        stage_name = _stage_name(tournament_id, sid, stage_round, m.get("stageName") or meta["name"])
         rows.append({
             "tour_match_id": int(m["id"]),
             "tournament_id": int(tournament_id),
             "competition": competition,
-            "round_no": round_no,
+            "stage_id": sid,
+            "stage_kind": kind,
+            "stage_round": stage_round,
+            "round_no": stage_round,
             "leg": leg,
-            "stage_name": str(m.get("stageName") or ""),
+            "stage_name": stage_name,
             "home_team": str(home).strip(),
             "away_team": str(away).strip(),
             "home_score": res["home_score"],
@@ -182,7 +186,7 @@ def map_tournament_rows(tournament_id: int, competition: str, stages: list, matc
             "match_time": str(mtime) if scheduled else None,
             "scheduled": scheduled,
         })
-    return {"rows": rows, "skipped": skipped, "round_map": round_map}
+    return {"rows": rows, "skipped": skipped}
 
 
 def _sync_equal(local, row: dict) -> bool:
@@ -216,8 +220,8 @@ def plan_sync(rows: list, local_rows: list) -> dict:
         if tmid is not None:
             by_tmid.setdefault(int(tmid), row)
         key = (
-            int(row["tournament_id"]), int(row["round_no"]), int(row["leg"]),
-            normalize_team(row["home_team"]), normalize_team(row["away_team"]),
+            int(row["tournament_id"]), int(row["stage_id"]), int(row["stage_round"]),
+            int(row["leg"]), normalize_team(row["home_team"]), normalize_team(row["away_team"]),
         )
         by_key.setdefault(key, row)
 
@@ -232,21 +236,21 @@ def plan_sync(rows: list, local_rows: list) -> dict:
         row = by_tmid.get(t["tour_match_id"])
         if row is None:
             row = by_key.get((
-                t["tournament_id"], t["round_no"], t["leg"],
+                t["tournament_id"], t["stage_id"], t["stage_round"], t["leg"],
                 normalize_team(t["home_team"]), normalize_team(t["away_team"]),
             ))
         if row is None:
-            # 主客反不猜：同轮同 leg 主客对调能对上 → 记冲突，不覆盖也不补建
+            # 主客反不猜：同阶段同轮同 leg 主客对调能对上 → 记冲突，不覆盖也不补建
             reversed_row = by_key.get((
-                t["tournament_id"], t["round_no"], t["leg"],
+                t["tournament_id"], t["stage_id"], t["stage_round"], t["leg"],
                 normalize_team(t["away_team"]), normalize_team(t["home_team"]),
             ))
             if reversed_row is not None:
                 matched_ids.add(int(reversed_row["id"]))
                 conflicts.append({
-                    "competition": t["competition"], "round_no": t["round_no"],
-                    "leg": t["leg"], "home_team": t["home_team"],
-                    "away_team": t["away_team"],
+                    "competition": t["competition"], "stage_id": t["stage_id"],
+                    "stage_round": t["stage_round"], "leg": t["leg"],
+                    "home_team": t["home_team"], "away_team": t["away_team"],
                     "reason": "主客与本地相反，未覆盖",
                 })
                 continue
@@ -260,8 +264,9 @@ def plan_sync(rows: list, local_rows: list) -> dict:
 
     missing_tour = [
         {
-            "competition": r["competition"], "round_no": r["round_no"],
-            "leg": r["leg"], "home_team": r["home_team"], "away_team": r["away_team"],
+            "competition": r["competition"], "stage_id": r["stage_id"],
+            "stage_round": r["stage_round"], "leg": r["leg"],
+            "home_team": r["home_team"], "away_team": r["away_team"],
         }
         for rid, r in ((int(x["id"]), dict(x)) for x in local_rows)
         if rid not in matched_ids
@@ -271,44 +276,6 @@ def plan_sync(rows: list, local_rows: list) -> dict:
         "missing_tour": missing_tour, "conflicts": conflicts,
     }
 
-
-async def load_round_map(dao) -> dict:
-    """读 kv 换算表 → {tournament_id: {round_no: tour stage 内轮次}}；无表/坏表返回 {}。"""
-    try:
-        raw = await dao.get_config(TOUR_ROUND_MAP_KEY)
-        data = json.loads(raw) if raw else None
-    except Exception:
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    out: dict = {}
-    for tid, rounds in data.items():
-        try:
-            tid_int = int(tid)
-        except (TypeError, ValueError):
-            continue
-        if isinstance(rounds, dict):
-            mapping = {}
-            for rnd, tour_rnd in rounds.items():
-                try:
-                    mapping[int(rnd)] = int(tour_rnd)
-                except (TypeError, ValueError):
-                    continue
-            out[tid_int] = mapping
-    return out
-
-
-def effective_round(round_map: dict, tournament_id: int, round_no: int) -> int:
-    """本地 round_no（带 stage offset）→ club 定位用的 tour stage 内轮次。
-
-    无换算表/该轮不在表内（v2 迁移行等）按原值返回：顶级 1–22 与冠军杯小组
-    1–6 本就与 tour 轮次对齐，回落即正确。
-    """
-    try:
-        tid_map = round_map.get(int(tournament_id)) or {}
-        return int(tid_map.get(int(round_no), round_no))
-    except (TypeError, ValueError):
-        return int(round_no)
 
 
 def local_rows_for_tournament(local_rows: list, tournament_id: int) -> list:
@@ -391,9 +358,6 @@ class TourSyncService:
         conflicts: list = []
         per_tournament: list = []
         errors: list = []
-        # 轮次换算表：保留上次成功映射（单赛事本次失败时其旧映射仍可用），成功者覆盖
-        round_maps: dict = await load_round_map(self._dao)
-        rounds_dirty = False
 
         timeout = aiohttp.ClientTimeout(total=_TIMEOUT_SECONDS)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -417,9 +381,6 @@ class TourSyncService:
                         skipped[k] = skipped.get(k, 0) + v
                     missing_tour.extend(plan["missing_tour"])
                     conflicts.extend(plan["conflicts"])
-                    if mapped["round_map"]:
-                        round_maps[int(tid)] = mapped["round_map"]
-                        rounds_dirty = True
                     entry.update({
                         "status": "ok", "fetched": len(mapped["rows"]),
                         "created": counts["created"], "updated": counts["updated"],
@@ -430,20 +391,6 @@ class TourSyncService:
                     errors.append(f"{comp}（tournamentId={tid}）：{type(e).__name__}: {e}")
                     entry.update({"status": "error", "error": str(e)})
                 per_tournament.append(entry)
-
-        if rounds_dirty:
-            # JSON 键只能为字符串：{tid: {round_no: tour_round}} 落 kv（int↔str 由读写两侧转换）
-            serialized = {
-                str(tid): {str(rnd): tr for rnd, tr in rounds.items()}
-                for tid, rounds in round_maps.items()
-            }
-            try:
-                await self._dao.set_config(
-                    TOUR_ROUND_MAP_KEY,
-                    json.dumps(serialized, ensure_ascii=False, separators=(",", ":")),
-                )
-            except Exception as e:  # kv 写失败不影响同步结果（换算表回落原值）
-                logger.warning(f"tour_round_map kv 写入失败: {type(e).__name__}: {e}")
 
         if errors and len(errors) >= len(tournaments):
             status = "error"
