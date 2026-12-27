@@ -1,7 +1,7 @@
 name: astrbot_plugin_whleague_revenue_system # 插件唯一识别名，以 astrbot_plugin_ 前缀开头
 display_name: WHL 展示插件 # 用于展示的名字
 desc: WHL 展示插件：赛程/赛果同步（tour 唯一真源）、天气、轮次预告图、轮次统计图、赛季走势图、帮助。 # 插件简短描述
-version: v3.1.0 # 插件版本号
+version: v3.1.1 # 插件版本号
 author: WHLofficial # 作者
 repo: "https://github.com/WHLofficial/astrbot_plugin_whleague_revenue_system"
 support_platforms:

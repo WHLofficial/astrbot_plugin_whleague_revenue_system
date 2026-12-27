@@ -3,6 +3,14 @@
 本文件记录本项目的显著变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [3.1.1] - 2026-12-27
+
+### Fixed
+
+- **次级联赛决赛阶段轮次解析**：`services/formula.py` 将「决赛阶段冲刺组 / 决赛阶段挑战组」映射到 tour stage 3/4；`次级15`–`次级20` 解析为 stage_round 1..6（保留 display_round 15..20 供图表标签），`次级附加赛` 仍对应 stage 5；修复 15 轮以后查询落空。
+- **阶段过滤与图表标签**：天气/上座拉取和统计图按 `RoundRef.stage_ids` 同时匹配冲刺组/挑战组（stage 3/4）；图表 tag 优先用 `display_round`，避免次级预赛第 1 轮与决赛阶段第 15 轮重名；tour_sync 兜底阶段名同步为「决赛阶段冲刺组 / 决赛阶段挑战组」。
+- **版本**：插件 3.1.0 → 3.1.1。
+
 ## [3.1.0] - 2026-11-28
 
 ### Added
