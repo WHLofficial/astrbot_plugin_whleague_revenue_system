@@ -691,8 +691,8 @@ class ChartService:
         rows = [dict(m) for m in await self._dao.list_matches_by_season(season)]
         if texts:
             rows = [m for m in rows if m["competition"] in texts]
-        if ref.stage_id is not None:
-            rows = [m for m in rows if int(m["stage_id"]) == ref.stage_id]
+        if ref.stage_ids or ref.stage_id is not None:
+            rows = [m for m in rows if ref.stage_match(int(m["stage_id"]))]
         if ref.stage_name:
             rows = [m for m in rows if str(m.get("stage_name") or "") == ref.stage_name]
         if ref.stage_round is not None:
@@ -805,7 +805,8 @@ class ChartService:
             ("观众人数", 140, "r"), ("上座率", 110, "r"),
         ]
         totals_strip = build_totals_strip(total, avg)
-        tag = f"{ref.stage_name or ''}{ref.stage_round or ''}{('L' + str(leg)) if leg else ''}"
+        shown_round = ref.display_round if ref.display_round is not None else ref.stage_round
+        tag = f"{ref.stage_name or ''}{shown_round or ''}{('L' + str(leg)) if leg else ''}"
         out = self.charts_dir / f"round_s{season}_{_fs_safe(comp_label)}_{_fs_safe(tag)}.png"
         try:
             _draw_table(title, subtitle, headers, rows, totals_strip, str(out),
@@ -893,7 +894,8 @@ class ChartService:
                           wx_rows, None, header_fill, header_text, row_colors=wx_colors, scale=S)
         img = img.resize((width, height), Image.LANCZOS)
 
-        tag = f"{ref.stage_name or ''}{ref.stage_round or ''}{('L' + str(leg)) if leg else ''}"
+        shown_round = ref.display_round if ref.display_round is not None else ref.stage_round
+        tag = f"{ref.stage_name or ''}{shown_round or ''}{('L' + str(leg)) if leg else ''}"
         out = self.charts_dir / f"preview_s{season}_{_fs_safe(comp_label)}_{_fs_safe(tag)}.png"
         try:
             img.save(out)

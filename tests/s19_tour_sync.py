@@ -82,6 +82,45 @@ async def test_parse_round_ref_no_space_legs():
     assert (ref.stage_id, ref.stage_round) == (1, 12)
 
 
+async def test_secondary_final_rounds_and_stage_names():
+    from astrbot_plugin_whleague_revenue_system.services.formula import parse_round_ref
+
+    # 次级 15–20 轮 = 决赛阶段（冲刺组 stage3 + 挑战组 stage4 共用），阶段内轮次 1–6
+    ref = parse_round_ref({}, "次级15")
+    assert (ref.competition, ref.stage_id, ref.stage_ids) == ("次级联赛", 3, (3, 4))
+    assert (ref.stage_round, ref.display_round, ref.label) == (1, 15, "决赛阶段·第15轮")
+    assert ref.stage_match(3) and ref.stage_match(4) and not ref.stage_match(2)
+    ref = parse_round_ref({}, "次级20")
+    assert (ref.stage_id, ref.stage_ids, ref.stage_round, ref.display_round) == (3, (3, 4), 6, 20)
+
+    # 预赛 1–14 仍落 stage2 原轮次
+    ref = parse_round_ref({}, "次级14")
+    assert (ref.stage_id, ref.stage_ids, ref.stage_round, ref.label) == (2, (2,), 14, "第14轮")
+
+    # 显式阶段名：tour 真名与短名/旧名都要认
+    ref = parse_round_ref({}, "次级冲刺组3")
+    assert (ref.stage_id, ref.stage_ids, ref.stage_round, ref.stage_name) == (
+        3, (3,), 3, "决赛阶段冲刺组",
+    )
+    ref = parse_round_ref({}, "次级冠军组首回合")
+    assert (ref.stage_id, ref.stage_ids, ref.stage_round, ref.leg, ref.stage_name) == (
+        3, (3,), None, 1, "决赛阶段冲刺组",
+    )
+    ref = parse_round_ref({}, "次级决赛阶段挑战组4")
+    assert (ref.stage_id, ref.stage_ids, ref.stage_round, ref.stage_name) == (
+        4, (4,), 4, "决赛阶段挑战组",
+    )
+
+    # 越界明确报错，而不是悄悄查无此轮
+    for bad in ("次级21", "次级冲刺组7"):
+        try:
+            parse_round_ref({}, bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{bad} 应该报错")
+
+
 async def test_map_rows_leg_walkover_tbd_bye():
     mapped = map_tournament_rows(22, "次级联赛", STAGES_SECOND, [
         _m(9101, 201, 14, "勒沃库森", "多特蒙德", "finished", sh=2, sa=0, stage_name="预赛"),
