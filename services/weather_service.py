@@ -53,8 +53,8 @@ class WeatherService:
         rows = [dict(m) for m in await self._dao.list_matches_by_season(season)]
         if texts:
             rows = [m for m in rows if m["competition"] in texts]
-        if ref.stage_id is not None:
-            rows = [m for m in rows if int(m["stage_id"]) == ref.stage_id]
+        if ref.stage_ids or ref.stage_id is not None:
+            rows = [m for m in rows if ref.stage_match(int(m["stage_id"]))]
         if ref.stage_name:
             rows = [m for m in rows if str(m.get("stage_name") or "") == ref.stage_name]
         if ref.stage_round is not None:

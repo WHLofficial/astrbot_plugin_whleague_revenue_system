@@ -117,7 +117,7 @@ def _stage_name(tournament_id: int, stage_id: int, stage_round: int, raw: str = 
     if tid == 1:
         return "联赛"
     if tid == 2:
-        return {2: "预赛阶段", 3: "冠军组", 4: "挑战组", 5: "附加赛"}.get(sid, f"阶段{sid}")
+        return {2: "预赛阶段", 3: "决赛阶段冲刺组", 4: "决赛阶段挑战组", 5: "附加赛"}.get(sid, f"阶段{sid}")
     if tid == 3:
         if sid == 6:
             return "小组赛"

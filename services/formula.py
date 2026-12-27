@@ -76,11 +76,12 @@ def split_competition(cfg: dict, s: str) -> tuple[str | None, str]:
 _STAGE_NAMES = (
     ("1/4决赛", ("1/4决赛", "四分之一决赛", "八强")),
     ("半决赛", ("半决赛",)),
+    # 次级决赛阶段两组（tour 真名）；旧「冠军组」按强组别名兼容。必须排在「决赛」之前。
+    ("决赛阶段冲刺组", ("决赛阶段冲刺组", "冲刺组", "冠军组")),
+    ("决赛阶段挑战组", ("决赛阶段挑战组", "挑战组")),
     ("决赛", ("决赛",)),
     ("小组赛", ("小组赛",)),
     ("附加赛", ("附加赛",)),
-    ("冠军组", ("冠军组",)),
-    ("挑战组", ("挑战组",)),
     ("预赛阶段", ("预赛阶段", "预赛")),
 )
 _CUP_ELIM = {"1/4决赛": 1, "半决赛": 2, "决赛": 3}
@@ -96,6 +97,20 @@ class RoundRef:
     stage_round: int | None
     leg: int
     label: str
+    # 同一展示轮次可能跨多个 tour stage（次级 15–20 轮 = 冲刺组 stage3 + 挑战组 stage4）
+    stage_ids: tuple[int, ...] = ()
+    # 赛历展示轮次（如次级决赛阶段 15–20）；没有跨阶段换算时可为 None
+    display_round: int | None = None
+
+    def stage_match(self, stage_id: int | None) -> bool:
+        """该行 stage_id 是否属于本次轮次查询。"""
+        if stage_id is None:
+            return True
+        if self.stage_ids:
+            return int(stage_id) in self.stage_ids
+        if self.stage_id is not None:
+            return int(stage_id) == self.stage_id
+        return True
 
 
 def _stage_id_for(competition: str | None, stage_name: str | None, round_no: int | None) -> int | None:
@@ -105,7 +120,14 @@ def _stage_id_for(competition: str | None, stage_name: str | None, round_no: int
     if comp == "顶级联赛":
         return 1
     if comp == "次级联赛":
-        return {"冠军组": 3, "挑战组": 4, "附加赛": 5, "预赛阶段": 2}.get(name, 2)
+        return {
+            "决赛阶段冲刺组": 3,
+            "冠军组": 3,
+            "决赛阶段挑战组": 4,
+            "挑战组": 4,
+            "附加赛": 5,
+            "预赛阶段": 2,
+        }.get(name, 2)
     if comp == "冠军杯":
         if name in _CUP_ELIM:
             return 7
@@ -171,11 +193,55 @@ def parse_round_ref(cfg: dict, token) -> RoundRef:
         # 次级附加赛只有一轮淘汰，首/次回合共用一个 stage_round
         round_no = 1
 
-    stage_id = _stage_id_for(comp, stage_name, round_no)
+    stage_ids: tuple[int, ...] = ()
+    display_round: int | None = None
+    if comp == "次级联赛":
+        if stage_name is None and round_no is not None:
+            if 15 <= round_no <= 20:
+                # 展示 15–20 轮 = 决赛阶段第 1–6 轮（冲刺组 stage3 + 挑战组 stage4）
+                display_round = round_no
+                round_no -= 14
+                stage_id = 3
+                stage_ids = (3, 4)
+            elif 1 <= round_no <= 14:
+                display_round = round_no
+                stage_id = 2
+                stage_ids = (2,)
+            else:
+                raise ValueError("次级联赛轮次只能是 1-20（1-14 预赛阶段，15-20 决赛阶段）")
+        elif stage_name in ("决赛阶段冲刺组", "决赛阶段挑战组"):
+            if round_no is not None and not (1 <= round_no <= 6):
+                raise ValueError("次级决赛阶段轮次只能是 1-6")
+            if round_no is not None:
+                display_round = round_no + 14
+            stage_id = 3 if stage_name == "决赛阶段冲刺组" else 4
+            stage_ids = (stage_id,)
+        elif stage_name == "附加赛":
+            stage_id = 5
+            stage_ids = (5,)
+        elif stage_name == "预赛阶段":
+            display_round = round_no
+            stage_id = 2
+            stage_ids = (2,)
+        else:
+            stage_id = 2
+            stage_ids = (2,)
+    else:
+        stage_id = _stage_id_for(comp, stage_name, round_no)
+        if stage_id is not None:
+            stage_ids = (stage_id,)
+
     if comp == "冠军杯" and stage_id is None:
         raise ValueError("冠军杯需要明确阶段：小组赛/1/4决赛/半决赛/决赛")
 
-    if comp == "冠军杯" and stage_name in _CUP_ELIM:
+    if (
+        comp == "次级联赛"
+        and stage_name is None
+        and display_round is not None
+        and display_round > 14
+    ):
+        label = f"决赛阶段·第{display_round}轮"
+    elif comp == "冠军杯" and stage_name in _CUP_ELIM:
         # 冠军杯淘汰赛的 stage_round 是 1/2/3，不再拼「第 N 轮」，标题就是「半决赛·次回合」
         label = stage_name
     elif stage_name and round_no is not None:
@@ -186,7 +252,16 @@ def parse_round_ref(cfg: dict, token) -> RoundRef:
         label = f"第{round_no}轮"
     if leg:
         label += "·首回合" if leg == 1 else "·次回合"
-    return RoundRef(comp, stage_id, stage_name, round_no, leg, label)
+    return RoundRef(
+        comp,
+        stage_id,
+        stage_name,
+        round_no,
+        leg,
+        label,
+        stage_ids=stage_ids,
+        display_round=display_round,
+    )
 
 
 def parse_round_token(cfg: dict, token) -> tuple[str | None, int]:
